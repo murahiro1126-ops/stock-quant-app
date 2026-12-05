@@ -40,6 +40,9 @@ CHANNELS = {
 }
 
 EMOTION_KEYS = ("Euphoria", "Fear", "Mockery", "Anger", "Calm")
+ASAKURA_EXCLUDED_TITLE_KEYWORDS = ("セミナー", "ハイライト")
+KAMIOKA_EXCLUDED_TITLE_KEYWORDS = ("帝王学",)
+ASAKURA_ALLOWED_WEEKDAYS = {2, 4}
 JST = timezone(timedelta(hours=9), name="JST")
 HISTORY_PATH = Path(__file__).resolve().parent / "data" / "sentiment_history.csv"
 HISTORY_FIELDS = (
@@ -176,6 +179,56 @@ def to_jst_published_date(published_at: str) -> str:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(JST).date().isoformat()
+
+
+def filter_channel_videos(
+    channel_key: str,
+    videos: list[dict[str, Any]],
+    *,
+    choose_daily_top: bool = True,
+) -> list[dict[str, Any]]:
+    """Apply channel-specific scan-time rules without changing video records."""
+    filtered = []
+    for video in videos:
+        title = str(video.get("title") or video.get("video_title") or "")
+        if channel_key == "bull_asakura":
+            if any(
+                keyword in title
+                for keyword in ASAKURA_EXCLUDED_TITLE_KEYWORDS
+            ):
+                continue
+            published_date = video.get("published_date")
+            if not published_date:
+                published_at = video.get("published_at")
+                if not isinstance(published_at, str):
+                    raise ValueError("動画レコードに published_at がありません")
+                published_date = to_jst_published_date(published_at)
+            if (
+                datetime.fromisoformat(str(published_date)).weekday()
+                not in ASAKURA_ALLOWED_WEEKDAYS
+            ):
+                continue
+        elif channel_key == "entertainer_kamioka":
+            if any(
+                keyword in title
+                for keyword in KAMIOKA_EXCLUDED_TITLE_KEYWORDS
+            ):
+                continue
+        filtered.append(video)
+
+    if channel_key != "bull_asakura" or not choose_daily_top:
+        return filtered
+
+    best_by_date: dict[str, dict[str, Any]] = {}
+    for video in filtered:
+        published_date = video.get("published_date")
+        if not published_date:
+            published_date = to_jst_published_date(video["published_at"])
+        previous = best_by_date.get(str(published_date))
+        view_count = int(video.get("view_count") or 0)
+        if previous is None or view_count > int(previous.get("view_count") or 0):
+            best_by_date[str(published_date)] = video
+    return list(best_by_date.values())
 
 
 def _parse_scanned_at(value: str) -> datetime:
@@ -536,11 +589,10 @@ def get_recent_videos(
     )
 
 
-def get_video_stats_and_comments(
+def get_video_stats(
     video_id: str,
     youtube_api_key: str,
-    max_comments: int = 30,
-) -> tuple[dict[str, str], list[str]]:
+) -> dict[str, str]:
     v_params = urllib.parse.urlencode(
         {
             "part": "statistics",
@@ -551,12 +603,18 @@ def get_video_stats_and_comments(
     video_data = fetch_json(
         f"https://www.googleapis.com/youtube/v3/videos?{v_params}"
     )
-    stats = (
+    return (
         video_data["items"][0]["statistics"]
         if video_data.get("items")
         else {}
     )
 
+
+def get_video_comments(
+    video_id: str,
+    youtube_api_key: str,
+    max_comments: int = 30,
+) -> list[str]:
     c_params = urllib.parse.urlencode(
         {
             "part": "snippet",
@@ -573,7 +631,7 @@ def get_video_stats_and_comments(
         )
     except YouTubeSentimentError as exc:
         if "HTTP 403" in str(exc):
-            return stats, []
+            return []
         raise
 
     comments = []
@@ -586,6 +644,20 @@ def get_video_stats_and_comments(
         )
         if isinstance(text, str) and text.strip():
             comments.append(text.strip())
+    return comments
+
+
+def get_video_stats_and_comments(
+    video_id: str,
+    youtube_api_key: str,
+    max_comments: int = 30,
+) -> tuple[dict[str, str], list[str]]:
+    stats = get_video_stats(video_id, youtube_api_key)
+    comments = get_video_comments(
+        video_id,
+        youtube_api_key,
+        max_comments=max_comments,
+    )
     return stats, comments
 
 
@@ -777,12 +849,64 @@ def scan_channels(
                 )
                 continue
 
-            for video in videos:
+            eligible_videos = filter_channel_videos(
+                channel_key,
+                videos,
+                choose_daily_top=False,
+            )
+            print(
+                f"sentiment filter {channel_key}: "
+                f"{len(videos)} -> {len(eligible_videos)} eligible"
+            )
+            scored_videos = []
+            for video in eligible_videos:
                 video_key = (channel_key, video["video_id"])
                 if not force_refresh and video_key in existing_keys:
                     continue
                 try:
-                    stats, comments = get_video_stats_and_comments(
+                    stats = get_video_stats(
+                        video["video_id"],
+                        youtube_api_key,
+                    )
+                    scored_videos.append(
+                        {
+                            **video,
+                            "published_date": to_jst_published_date(
+                                video["published_at"]
+                            ),
+                            "view_count": int(stats.get("viewCount") or 0),
+                            "stats": stats,
+                        }
+                    )
+                except YouTubeSentimentError as exc:
+                    results.append(
+                        {
+                            **info,
+                            **video,
+                            "error": str(exc),
+                        }
+                    )
+
+            selected_videos = filter_channel_videos(
+                channel_key,
+                scored_videos,
+            )
+            if channel_key == "bull_asakura":
+                selected_summary = ", ".join(
+                    f"{video['published_date']}:{video['video_id']}"
+                    f"({video['view_count']})"
+                    for video in selected_videos
+                )
+                print(
+                    f"sentiment daily selection {channel_key}: "
+                    f"{len(scored_videos)} -> {len(selected_videos)}; "
+                    f"{selected_summary or 'no videos selected'}"
+                )
+
+            for video in selected_videos:
+                try:
+                    stats = video["stats"]
+                    comments = get_video_comments(
                         video["video_id"],
                         youtube_api_key,
                         max_comments=max_comments,

@@ -11,9 +11,11 @@ from youtube_sentiment import (
     calculate_sentiment_metrics,
     classify_comments_batch,
     fetch_json,
+    filter_channel_videos,
     get_latest_video,
     get_recent_videos,
     get_video_stats_and_comments,
+    filter_channel_videos,
     save_sentiment_history,
     scan_channels,
     to_jst_published_date,
@@ -81,6 +83,63 @@ def test_to_jst_published_date_converts_utc_to_jst_date():
     assert to_jst_published_date("2026-01-01T18:00:00Z") == "2026-01-02"
 
 
+def test_filter_channel_videos_applies_channel_rules_in_jst():
+    videos = [
+        {
+            "video_id": "wednesday-low",
+            "title": "市況解説",
+            "published_at": "2026-01-06T15:00:00Z",
+            "view_count": 100,
+        },
+        {
+            "video_id": "wednesday-top",
+            "title": "市況まとめ",
+            "published_at": "2026-01-06T16:00:00Z",
+            "view_count": 200,
+        },
+        {
+            "video_id": "friday",
+            "title": "相場展望",
+            "published_at": "2026-01-08T15:00:00Z",
+            "view_count": 50,
+        },
+        {
+            "video_id": "thursday",
+            "title": "市況解説",
+            "published_at": "2026-01-07T15:00:00Z",
+            "view_count": 500,
+        },
+        {
+            "video_id": "seminar",
+            "title": "セミナー",
+            "published_at": "2026-01-06T17:00:00Z",
+            "view_count": 1000,
+        },
+        {
+            "video_id": "highlight",
+            "title": "ハイライト",
+            "published_at": "2026-01-08T16:00:00Z",
+            "view_count": 1000,
+        },
+    ]
+
+    assert [
+        video["video_id"]
+        for video in filter_channel_videos("bull_asakura", videos)
+    ] == ["wednesday-top", "friday"]
+    assert filter_channel_videos("bear_buffett", videos) == videos
+    assert [
+        video["video_id"]
+        for video in filter_channel_videos(
+            "entertainer_kamioka",
+            [
+                {"video_id": "excluded", "title": "帝王学の話"},
+                {"video_id": "kept", "title": "相場解説"},
+            ],
+        )
+    ] == ["kept"]
+
+
 def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
     monkeypatch.setattr(
         "youtube_sentiment.HISTORY_PATH",
@@ -109,14 +168,16 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
             }
         ]
 
-    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+    def fake_get_video_stats(video_id, api_key):
+        assert video_id == "video-1"
+        assert api_key == "youtube-key"
+        return {"viewCount": "123", "commentCount": "9"}
+
+    def fake_get_video_comments(video_id, api_key, max_comments):
         assert video_id == "video-1"
         assert api_key == "youtube-key"
         assert max_comments == 30
-        return (
-            {"viewCount": "123", "commentCount": "9"},
-            ["テストコメント"],
-        )
+        return ["テストコメント"]
 
     def fake_classify_comments_batch(channel_name, title, comments, api_key):
         assert channel_name == "テストチャンネル"
@@ -137,8 +198,12 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
         fake_get_recent_videos,
     )
     monkeypatch.setattr(
-        "youtube_sentiment.get_video_stats_and_comments",
-        fake_get_video_stats_and_comments,
+        "youtube_sentiment.get_video_stats",
+        fake_get_video_stats,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_comments",
+        fake_get_video_comments,
     )
     monkeypatch.setattr(
         "youtube_sentiment.classify_comments_batch",
@@ -179,6 +244,88 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
     assert isinstance(result["net_sentiment"], float)
 
 
+def test_asakura_scan_classifies_only_highest_view_video_per_jst_day(
+    monkeypatch,
+    tmp_path,
+    capsys,
+):
+    monkeypatch.setattr(
+        "youtube_sentiment.HISTORY_PATH",
+        tmp_path / "scan-history.csv",
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.CHANNELS",
+        {
+            "bull_asakura": {
+                "name": "朝倉テスト",
+                "channel_id": "UCtest-channel-id",
+            }
+        },
+    )
+    videos = [
+        {
+            "video_id": "lower-views",
+            "title": "市況解説",
+            "published_at": "2026-01-06T15:00:00Z",
+        },
+        {
+            "video_id": "higher-views",
+            "title": "市況まとめ",
+            "published_at": "2026-01-06T16:00:00Z",
+        },
+        {
+            "video_id": "excluded-seminar",
+            "title": "セミナー",
+            "published_at": "2026-01-06T17:00:00Z",
+        },
+    ]
+    monkeypatch.setattr(
+        "youtube_sentiment.get_recent_videos",
+        lambda *args, **kwargs: videos,
+    )
+    stats_calls = []
+    comment_calls = []
+
+    def fake_get_video_stats(video_id, api_key):
+        stats_calls.append(video_id)
+        return {
+            "viewCount": "200" if video_id == "higher-views" else "100",
+            "commentCount": "1",
+        }
+
+    def fake_get_video_comments(video_id, api_key, max_comments):
+        comment_calls.append(video_id)
+        return ["コメント"]
+
+    monkeypatch.setattr("youtube_sentiment.get_video_stats", fake_get_video_stats)
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_comments",
+        fake_get_video_comments,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.classify_comments_batch",
+        lambda *args: {
+            "Euphoria": 1,
+            "Fear": 0,
+            "Mockery": 0,
+            "Anger": 0,
+            "Calm": 0,
+            "comment_details": [],
+        },
+    )
+
+    records = scan_channels(
+        "youtube-key",
+        "gemini-key",
+        gemini_request_interval=0,
+    )
+
+    assert stats_calls == ["lower-views", "higher-views"]
+    assert comment_calls == ["higher-views"]
+    assert [record["video_id"] for record in records] == ["higher-views"]
+    assert "2026-01-07:higher-views(200)" in capsys.readouterr().out
+
+
 def test_scan_and_save_keeps_same_day_videos_as_separate_records(
     monkeypatch,
     tmp_path,
@@ -190,7 +337,7 @@ def test_scan_and_save_keeps_same_day_videos_as_separate_records(
     monkeypatch.setattr(
         "youtube_sentiment.CHANNELS",
         {
-            "bull_asakura": {
+            "bear_buffett": {
                 "name": "テストチャンネル",
                 "channel_id": "UCtest-channel-id",
             }
@@ -211,13 +358,14 @@ def test_scan_and_save_keeps_same_day_videos_as_separate_records(
             for video_id, hour in (("video-1", "01"), ("video-2", "08"))
         ]
 
-    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+    def fake_get_video_stats(video_id, api_key):
+        assert api_key == "youtube-key"
+        return {"viewCount": "100", "commentCount": "1"}
+
+    def fake_get_video_comments(video_id, api_key, max_comments):
         assert api_key == "youtube-key"
         assert max_comments == 30
-        return (
-            {"viewCount": "100", "commentCount": "1"},
-            [f"コメント {video_id}"],
-        )
+        return [f"コメント {video_id}"]
 
     def fake_classify_comments_batch(channel_name, title, comments, api_key):
         assert channel_name == "テストチャンネル"
@@ -238,8 +386,12 @@ def test_scan_and_save_keeps_same_day_videos_as_separate_records(
         fake_get_recent_videos,
     )
     monkeypatch.setattr(
-        "youtube_sentiment.get_video_stats_and_comments",
-        fake_get_video_stats_and_comments,
+        "youtube_sentiment.get_video_stats",
+        fake_get_video_stats,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_comments",
+        fake_get_video_comments,
     )
     monkeypatch.setattr(
         "youtube_sentiment.classify_comments_batch",
@@ -260,8 +412,8 @@ def test_scan_and_save_keeps_same_day_videos_as_separate_records(
     assert 0 < sleep_calls[0] <= 2
     assert status == {"added": 2, "updated": 0, "total": 2}
     assert {(row["channel_key"], row["video_id"]) for row in rows} == {
-        ("bull_asakura", "video-1"),
-        ("bull_asakura", "video-2"),
+        ("bear_buffett", "video-1"),
+        ("bear_buffett", "video-2"),
     }
     assert {row["published_date"] for row in rows} == {"2026-01-01"}
     assert len({row["scanned_at"] for row in rows}) == 1
@@ -288,20 +440,17 @@ def test_scan_skips_saved_videos_unless_force_refresh_is_enabled(
 ):
     history_path = tmp_path / "sentiment_history.csv"
     monkeypatch.setattr("youtube_sentiment.HISTORY_PATH", history_path)
-    save_sentiment_history(
-        [
-            _history_record(
-                "saved-video",
-                "2026-01-01",
-                "2026-01-02T10:00:00+09:00",
-            )
-        ],
-        history_path,
+    saved_record = _history_record(
+        "saved-video",
+        "2026-01-01",
+        "2026-01-02T10:00:00+09:00",
     )
+    saved_record["channel_key"] = "bear_buffett"
+    save_sentiment_history([saved_record], history_path)
     monkeypatch.setattr(
         "youtube_sentiment.CHANNELS",
         {
-            "bull_asakura": {
+            "bear_buffett": {
                 "name": "テストチャンネル",
                 "channel_id": "UCtest-channel-id",
             }
@@ -330,11 +479,15 @@ def test_scan_skips_saved_videos_unless_force_refresh_is_enabled(
     stats_calls = []
     classification_calls = []
 
-    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+    def fake_get_video_stats(video_id, api_key):
+        assert api_key == "youtube-key"
+        stats_calls.append(video_id)
+        return {"viewCount": "100", "commentCount": "1"}
+
+    def fake_get_video_comments(video_id, api_key, max_comments):
         assert api_key == "youtube-key"
         assert max_comments == 30
-        stats_calls.append(video_id)
-        return {"viewCount": "100", "commentCount": "1"}, ["コメント"]
+        return ["コメント"]
 
     def fake_classify_comments_batch(channel_name, title, comments, api_key):
         assert channel_name == "テストチャンネル"
@@ -351,8 +504,12 @@ def test_scan_skips_saved_videos_unless_force_refresh_is_enabled(
         }
 
     monkeypatch.setattr(
-        "youtube_sentiment.get_video_stats_and_comments",
-        fake_get_video_stats_and_comments,
+        "youtube_sentiment.get_video_stats",
+        fake_get_video_stats,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_comments",
+        fake_get_video_comments,
     )
     monkeypatch.setattr(
         "youtube_sentiment.classify_comments_batch",
@@ -395,7 +552,7 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
     monkeypatch.setattr(
         "youtube_sentiment.CHANNELS",
         {
-            "bull_asakura": {
+            "bear_buffett": {
                 "name": "テストチャンネル",
                 "channel_id": "UCtest-channel-id",
             }
@@ -416,20 +573,28 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
             for video_id in ("failed-video", "successful-video")
         ]
 
-    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+    def fake_get_video_stats(video_id, api_key):
         assert api_key == "youtube-key"
-        assert max_comments == 30
         if video_id == "failed-video":
             raise YouTubeSentimentError("一時的なAPIエラー")
-        return {"viewCount": "100", "commentCount": "1"}, ["コメント"]
+        return {"viewCount": "100", "commentCount": "1"}
+
+    def fake_get_video_comments(video_id, api_key, max_comments):
+        assert api_key == "youtube-key"
+        assert max_comments == 30
+        return ["コメント"]
 
     monkeypatch.setattr(
         "youtube_sentiment.get_recent_videos",
         fake_get_recent_videos,
     )
     monkeypatch.setattr(
-        "youtube_sentiment.get_video_stats_and_comments",
-        fake_get_video_stats_and_comments,
+        "youtube_sentiment.get_video_stats",
+        fake_get_video_stats,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_comments",
+        fake_get_video_comments,
     )
 
     def fake_classify_comments_batch(channel_name, title, comments, api_key):
