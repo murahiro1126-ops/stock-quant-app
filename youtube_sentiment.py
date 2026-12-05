@@ -6,10 +6,12 @@ import csv
 import json
 import os
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +58,10 @@ HISTORY_FIELDS = (
     "friction_index",
     "emotional_density",
 )
+API_MAX_RETRIES = 3
+API_RETRY_BASE_SECONDS = 1.0
+API_RETRY_MAX_SECONDS = 8.0
+GEMINI_REQUEST_INTERVAL_SECONDS = 2.0
 
 
 class YouTubeSentimentError(RuntimeError):
@@ -185,6 +191,34 @@ def _is_at_least_as_recent(candidate: str, current: str) -> bool:
     return _parse_scanned_at(candidate) >= _parse_scanned_at(current)
 
 
+def load_sentiment_history_keys(
+    history_path: str | Path | None = None,
+) -> set[tuple[str, str]]:
+    """Load channel/video keys already present in the history CSV."""
+    path = Path(history_path) if history_path is not None else HISTORY_PATH
+    if not path.exists():
+        return set()
+
+    with path.open("r", newline="", encoding="utf-8") as history_file:
+        reader = csv.DictReader(history_file)
+        if reader.fieldnames is None or not {
+            "channel_key",
+            "video_id",
+        } <= set(reader.fieldnames):
+            raise ValueError("履歴CSVに channel_key または video_id がありません")
+
+        keys = set()
+        for row in reader:
+            key = (
+                str(row.get("channel_key") or "").strip(),
+                str(row.get("video_id") or "").strip(),
+            )
+            if not all(key):
+                raise ValueError("履歴CSVに channel_key または video_id がありません")
+            keys.add(key)
+    return keys
+
+
 def save_sentiment_history(
     records: list[dict[str, Any]],
     history_path: str | Path | None = None,
@@ -268,6 +302,27 @@ def save_sentiment_history(
     return {"added": added, "updated": updated, "total": len(sorted_records)}
 
 
+def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                retry_time = parsedate_to_datetime(retry_after)
+                if retry_time.tzinfo is None:
+                    retry_time = retry_time.replace(tzinfo=timezone.utc)
+                return max(
+                    0.0,
+                    (retry_time - datetime.now(timezone.utc)).total_seconds(),
+                )
+            except (TypeError, ValueError, OverflowError):
+                pass
+    return min(
+        API_RETRY_BASE_SECONDS * (2**attempt),
+        API_RETRY_MAX_SECONDS,
+    )
+
+
 def fetch_json(
     url: str,
     payload: dict[str, Any] | None = None,
@@ -284,37 +339,60 @@ def fetch_json(
             method="POST",
         )
 
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            response_body = response.read()
-            status = response.status
-            if status != 200:
-                if _is_youtube_data_api_url(url):
-                    _log_youtube_api_error(url, status, response_body)
-                raise YouTubeSentimentError(
-                    f"APIリクエストが失敗しました（HTTP {status}）"
+    for attempt in range(API_MAX_RETRIES + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                response_body = response.read()
+                status = response.status
+                if status != 200:
+                    if _is_youtube_data_api_url(url):
+                        _log_youtube_api_error(url, status, response_body)
+                    raise YouTubeSentimentError(
+                        f"APIリクエストが失敗しました（HTTP {status}）"
+                    )
+                try:
+                    return json.loads(
+                        response_body.decode("utf-8", errors="replace")
+                    )
+                except json.JSONDecodeError:
+                    if _is_youtube_data_api_url(url):
+                        _log_youtube_api_error(url, status, response_body)
+                    raise
+        except urllib.error.HTTPError as exc:
+            if exc.code in {429, 500, 502, 503, 504} and attempt < API_MAX_RETRIES:
+                retry_after = (
+                    exc.headers.get("Retry-After")
+                    if exc.headers is not None
+                    else None
                 )
-            try:
-                return json.loads(response_body.decode("utf-8", errors="replace"))
-            except json.JSONDecodeError:
-                if _is_youtube_data_api_url(url):
-                    _log_youtube_api_error(url, status, response_body)
-                raise
-    except urllib.error.HTTPError as exc:
-        if _is_youtube_data_api_url(url):
-            _log_youtube_api_error(url, exc.code, exc.read())
-        raise YouTubeSentimentError(
-            f"APIリクエストが失敗しました（HTTP {exc.code}）"
-        ) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        if _is_youtube_data_api_url(url):
-            print(
-                f"YouTube Data API request failed ({type(exc).__name__})",
-                flush=True,
-            )
-        raise YouTubeSentimentError("APIへの接続またはレスポンス解析に失敗しました") from exc
-    except json.JSONDecodeError as exc:
-        raise YouTubeSentimentError("APIへの接続またはレスポンス解析に失敗しました") from exc
+                exc.close()
+                time.sleep(_retry_delay(attempt, retry_after))
+                continue
+            if _is_youtube_data_api_url(url):
+                error_body = exc.read()
+                exc.close()
+                _log_youtube_api_error(url, exc.code, error_body)
+            else:
+                exc.close()
+            raise YouTubeSentimentError(
+                f"APIリクエストが失敗しました（HTTP {exc.code}）"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt < API_MAX_RETRIES:
+                time.sleep(_retry_delay(attempt))
+                continue
+            if _is_youtube_data_api_url(url):
+                print(
+                    f"YouTube Data API request failed ({type(exc).__name__})",
+                    flush=True,
+                )
+            raise YouTubeSentimentError(
+                "APIへの接続またはレスポンス解析に失敗しました"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise YouTubeSentimentError(
+                "APIへの接続またはレスポンス解析に失敗しました"
+            ) from exc
 
 
 def get_latest_video(
@@ -344,6 +422,118 @@ def get_latest_video(
         "title": snippet["title"],
         "published_at": snippet["publishedAt"],
     }
+
+
+def get_recent_videos(
+    channel_id: str,
+    youtube_api_key: str,
+    days: int = 30,
+    now: datetime | None = None,
+    exclude_video_ids: set[str] | None = None,
+) -> list[dict[str, str]]:
+    """Get public uploads published within the trailing number of days."""
+    if days < 1:
+        raise ValueError("対象期間は1日以上で指定してください")
+
+    current_time = now or datetime.now(timezone.utc)
+    if current_time.tzinfo is None:
+        current_time = current_time.replace(tzinfo=timezone.utc)
+    cutoff = current_time.astimezone(timezone.utc) - timedelta(days=days)
+    excluded_video_ids = exclude_video_ids or set()
+    uploads_playlist_id = "UU" + channel_id[2:]
+    playlist_videos: list[dict[str, str]] = []
+    page_token = None
+
+    while True:
+        params = {
+            "part": "snippet",
+            "playlistId": uploads_playlist_id,
+            "maxResults": 50,
+            "key": youtube_api_key,
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        data = fetch_json(
+            "https://www.googleapis.com/youtube/v3/playlistItems?"
+            + urllib.parse.urlencode(params)
+        )
+        items = data.get("items", [])
+        found_older_video = False
+        for item in items:
+            snippet = item.get("snippet", {})
+            resource = snippet.get("resourceId", {})
+            video_id = resource.get("videoId")
+            published_at = snippet.get("publishedAt")
+            if not isinstance(video_id, str) or not isinstance(published_at, str):
+                continue
+            published_time = datetime.fromisoformat(
+                published_at.replace("Z", "+00:00")
+            )
+            if published_time.tzinfo is None:
+                published_time = published_time.replace(tzinfo=timezone.utc)
+            if published_time.astimezone(timezone.utc) < cutoff:
+                found_older_video = True
+                continue
+            if video_id in excluded_video_ids:
+                continue
+            playlist_videos.append(
+                {
+                    "video_id": video_id,
+                    "title": snippet.get("title", ""),
+                    "published_at": published_at,
+                }
+            )
+
+        if found_older_video:
+            break
+        page_token = data.get("nextPageToken")
+        if not page_token:
+            break
+
+    if not playlist_videos:
+        return []
+
+    videos_by_id = {video["video_id"]: video for video in playlist_videos}
+    recent_videos = []
+    video_ids = list(videos_by_id)
+    for start in range(0, len(video_ids), 50):
+        params = urllib.parse.urlencode(
+            {
+                "part": "snippet,status",
+                "id": ",".join(video_ids[start : start + 50]),
+                "key": youtube_api_key,
+            }
+        )
+        data = fetch_json(
+            f"https://www.googleapis.com/youtube/v3/videos?{params}"
+        )
+        for item in data.get("items", []):
+            snippet = item.get("snippet", {})
+            published_at = snippet.get("publishedAt")
+            if (
+                item.get("status", {}).get("privacyStatus") != "public"
+                or not isinstance(published_at, str)
+            ):
+                continue
+            published_time = datetime.fromisoformat(
+                published_at.replace("Z", "+00:00")
+            )
+            if published_time.tzinfo is None:
+                published_time = published_time.replace(tzinfo=timezone.utc)
+            if published_time.astimezone(timezone.utc) < cutoff:
+                continue
+            recent_videos.append(
+                {
+                    "video_id": item["id"],
+                    "title": snippet["title"],
+                    "published_at": published_at,
+                }
+            )
+    return sorted(
+        recent_videos,
+        key=lambda video: video["published_at"],
+        reverse=True,
+    )
 
 
 def get_video_stats_and_comments(
@@ -548,61 +738,108 @@ def scan_channels(
     youtube_api_key: str,
     gemini_api_key: str,
     max_comments: int = 30,
+    days: int = 30,
+    force_refresh: bool = False,
+    gemini_request_interval: float = GEMINI_REQUEST_INTERVAL_SECONDS,
 ) -> list[dict[str, Any]]:
     if not youtube_api_key:
         raise YouTubeSentimentError("YOUTUBE_API_KEYが設定されていません")
+    if days < 1:
+        raise ValueError("対象期間は1日以上で指定してください")
+    if gemini_request_interval < 0:
+        raise ValueError("Gemini APIの待機時間は0秒以上で指定してください")
 
+    existing_keys = set() if force_refresh else load_sentiment_history_keys()
     results = []
     scanned_at = datetime.now(JST).isoformat(timespec="seconds")
+    last_gemini_request_at = None
     for channel_key, info in CHANNELS.items():
         try:
-            video = get_latest_video(info["channel_id"], youtube_api_key)
-            if not video:
+            existing_video_ids = {
+                video_id
+                for saved_channel_key, video_id in existing_keys
+                if saved_channel_key == channel_key
+            }
+            videos = get_recent_videos(
+                info["channel_id"],
+                youtube_api_key,
+                days=days,
+                exclude_video_ids=existing_video_ids,
+            )
+            if not videos:
+                if existing_video_ids:
+                    continue
                 results.append(
                     {
                         **info,
-                        "error": "動画が取得できませんでした",
+                        "error": f"直近{days}日以内の公開動画がありません",
                     }
                 )
                 continue
 
-            stats, comments = get_video_stats_and_comments(
-                video["video_id"],
-                youtube_api_key,
-                max_comments=max_comments,
-            )
-            emotions = classify_comments_batch(
-                info["name"],
-                video["title"],
-                comments,
-                gemini_api_key,
-            )
-            metrics = calculate_sentiment_metrics(emotions)
-            view_count = int(stats.get("viewCount") or 0)
-            comment_total_youtube = int(stats.get("commentCount") or 0)
-            results.append(
-                {
-                    **info,
-                    **video,
-                    "published_date": to_jst_published_date(video["published_at"]),
-                    "scanned_at": scanned_at,
-                    "channel_key": channel_key,
-                    "channel_name": info["name"],
-                    "video_title": video["title"],
-                    "view_count": view_count,
-                    "comment_total_youtube": comment_total_youtube,
-                    "sample_count": int(metrics["total"]),
-                    **{key: int(emotions[key]) for key in EMOTION_KEYS},
-                    "net_sentiment": float(metrics["net_sentiment"]),
-                    "friction_index": float(metrics["friction_index"]),
-                    "emotional_density": float(metrics["emotional_density"]),
-                    "stats": stats,
-                    "comment_count": len(comments),
-                    "emotions": emotions,
-                    "metrics": metrics,
-                    "comment_details": emotions.get("comment_details", []),
-                }
-            )
+            for video in videos:
+                video_key = (channel_key, video["video_id"])
+                if not force_refresh and video_key in existing_keys:
+                    continue
+                try:
+                    stats, comments = get_video_stats_and_comments(
+                        video["video_id"],
+                        youtube_api_key,
+                        max_comments=max_comments,
+                    )
+                    if comments:
+                        if last_gemini_request_at is not None:
+                            elapsed = time.monotonic() - last_gemini_request_at
+                            wait_seconds = gemini_request_interval - elapsed
+                            if wait_seconds > 0:
+                                time.sleep(wait_seconds)
+                        last_gemini_request_at = time.monotonic()
+                    emotions = classify_comments_batch(
+                        info["name"],
+                        video["title"],
+                        comments,
+                        gemini_api_key,
+                    )
+                    metrics = calculate_sentiment_metrics(emotions)
+                    view_count = int(stats.get("viewCount") or 0)
+                    comment_total_youtube = int(stats.get("commentCount") or 0)
+                    results.append(
+                        {
+                            **info,
+                            **video,
+                            "published_date": to_jst_published_date(
+                                video["published_at"]
+                            ),
+                            "scanned_at": scanned_at,
+                            "channel_key": channel_key,
+                            "channel_name": info["name"],
+                            "video_title": video["title"],
+                            "view_count": view_count,
+                            "comment_total_youtube": comment_total_youtube,
+                            "sample_count": int(metrics["total"]),
+                            **{key: int(emotions[key]) for key in EMOTION_KEYS},
+                            "net_sentiment": float(metrics["net_sentiment"]),
+                            "friction_index": float(metrics["friction_index"]),
+                            "emotional_density": float(
+                                metrics["emotional_density"]
+                            ),
+                            "stats": stats,
+                            "comment_count": len(comments),
+                            "emotions": emotions,
+                            "metrics": metrics,
+                            "comment_details": emotions.get(
+                                "comment_details", []
+                            ),
+                        }
+                    )
+                except YouTubeSentimentError as exc:
+                    results.append(
+                        {
+                            **info,
+                            **video,
+                            "error": str(exc),
+                        }
+                    )
         except YouTubeSentimentError as exc:
             results.append(
                 {

@@ -1,6 +1,7 @@
 import csv
 import io
 import urllib.error
+from datetime import datetime, timezone
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ from youtube_sentiment import (
     classify_comments_batch,
     fetch_json,
     get_latest_video,
+    get_recent_videos,
     get_video_stats_and_comments,
     save_sentiment_history,
     scan_channels,
@@ -79,7 +81,11 @@ def test_to_jst_published_date_converts_utc_to_jst_date():
     assert to_jst_published_date("2026-01-01T18:00:00Z") == "2026-01-02"
 
 
-def test_scan_channels_returns_timeseries_fields(monkeypatch):
+def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "youtube_sentiment.HISTORY_PATH",
+        tmp_path / "scan-history.csv",
+    )
     monkeypatch.setattr(
         "youtube_sentiment.CHANNELS",
         {
@@ -90,14 +96,18 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch):
         },
     )
 
-    def fake_get_latest_video(channel_id, api_key):
+    def fake_get_recent_videos(channel_id, api_key, days, exclude_video_ids):
         assert channel_id == "UCtest-channel-id"
         assert api_key == "youtube-key"
-        return {
-            "video_id": "video-1",
-            "title": "テスト動画",
-            "published_at": "2026-01-01T18:00:00Z",
-        }
+        assert days == 30
+        assert exclude_video_ids == set()
+        return [
+            {
+                "video_id": "video-1",
+                "title": "テスト動画",
+                "published_at": "2026-01-01T18:00:00Z",
+            }
+        ]
 
     def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
         assert video_id == "video-1"
@@ -123,8 +133,8 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch):
         }
 
     monkeypatch.setattr(
-        "youtube_sentiment.get_latest_video",
-        fake_get_latest_video,
+        "youtube_sentiment.get_recent_videos",
+        fake_get_recent_videos,
     )
     monkeypatch.setattr(
         "youtube_sentiment.get_video_stats_and_comments",
@@ -167,6 +177,296 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch):
     assert result["comment_total_youtube"] == 9
     assert result["sample_count"] == 1
     assert isinstance(result["net_sentiment"], float)
+
+
+def test_scan_and_save_keeps_same_day_videos_as_separate_records(
+    monkeypatch,
+    tmp_path,
+):
+    monkeypatch.setattr(
+        "youtube_sentiment.HISTORY_PATH",
+        tmp_path / "scan-history.csv",
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.CHANNELS",
+        {
+            "bull_asakura": {
+                "name": "テストチャンネル",
+                "channel_id": "UCtest-channel-id",
+            }
+        },
+    )
+
+    def fake_get_recent_videos(channel_id, api_key, days, exclude_video_ids):
+        assert channel_id == "UCtest-channel-id"
+        assert api_key == "youtube-key"
+        assert days == 30
+        assert exclude_video_ids == set()
+        return [
+            {
+                "video_id": video_id,
+                "title": f"動画 {video_id}",
+                "published_at": f"2026-01-01T{hour}:00:00Z",
+            }
+            for video_id, hour in (("video-1", "01"), ("video-2", "08"))
+        ]
+
+    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+        assert api_key == "youtube-key"
+        assert max_comments == 30
+        return (
+            {"viewCount": "100", "commentCount": "1"},
+            [f"コメント {video_id}"],
+        )
+
+    def fake_classify_comments_batch(channel_name, title, comments, api_key):
+        assert channel_name == "テストチャンネル"
+        assert title in {"動画 video-1", "動画 video-2"}
+        assert len(comments) == 1
+        assert api_key == "gemini-key"
+        return {
+            "Euphoria": 1,
+            "Fear": 0,
+            "Mockery": 0,
+            "Anger": 0,
+            "Calm": 0,
+            "comment_details": [],
+        }
+
+    monkeypatch.setattr(
+        "youtube_sentiment.get_recent_videos",
+        fake_get_recent_videos,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_stats_and_comments",
+        fake_get_video_stats_and_comments,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.classify_comments_batch",
+        fake_classify_comments_batch,
+    )
+    sleep_calls = []
+    monkeypatch.setattr("youtube_sentiment.time.sleep", sleep_calls.append)
+
+    records = scan_channels("youtube-key", "gemini-key", days=30)
+    history_path = tmp_path / "sentiment_history.csv"
+    status = save_sentiment_history(records, history_path)
+
+    with history_path.open("r", newline="", encoding="utf-8") as history_file:
+        rows = list(csv.DictReader(history_file))
+
+    assert len(records) == 2
+    assert len(sleep_calls) == 1
+    assert 0 < sleep_calls[0] <= 2
+    assert status == {"added": 2, "updated": 0, "total": 2}
+    assert {(row["channel_key"], row["video_id"]) for row in rows} == {
+        ("bull_asakura", "video-1"),
+        ("bull_asakura", "video-2"),
+    }
+    assert {row["published_date"] for row in rows} == {"2026-01-01"}
+    assert len({row["scanned_at"] for row in rows}) == 1
+    assert all(row["scanned_at"].endswith("+09:00") for row in rows)
+    assert all(
+        row[field] != ""
+        for row in rows
+        for field in (
+            "Euphoria",
+            "Fear",
+            "Mockery",
+            "Anger",
+            "Calm",
+            "net_sentiment",
+            "friction_index",
+            "emotional_density",
+        )
+    )
+
+
+def test_scan_skips_saved_videos_unless_force_refresh_is_enabled(
+    monkeypatch,
+    tmp_path,
+):
+    history_path = tmp_path / "sentiment_history.csv"
+    monkeypatch.setattr("youtube_sentiment.HISTORY_PATH", history_path)
+    save_sentiment_history(
+        [
+            _history_record(
+                "saved-video",
+                "2026-01-01",
+                "2026-01-02T10:00:00+09:00",
+            )
+        ],
+        history_path,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.CHANNELS",
+        {
+            "bull_asakura": {
+                "name": "テストチャンネル",
+                "channel_id": "UCtest-channel-id",
+            }
+        },
+    )
+    exclude_calls = []
+
+    def fake_get_recent_videos(channel_id, api_key, days, exclude_video_ids):
+        assert channel_id == "UCtest-channel-id"
+        assert api_key == "youtube-key"
+        assert days == 30
+        exclude_calls.append(exclude_video_ids)
+        return [
+            {
+                "video_id": video_id,
+                "title": f"動画 {video_id}",
+                "published_at": "2026-01-01T01:00:00Z",
+            }
+            for video_id in ("saved-video", "new-video")
+        ]
+
+    monkeypatch.setattr(
+        "youtube_sentiment.get_recent_videos",
+        fake_get_recent_videos,
+    )
+    stats_calls = []
+    classification_calls = []
+
+    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+        assert api_key == "youtube-key"
+        assert max_comments == 30
+        stats_calls.append(video_id)
+        return {"viewCount": "100", "commentCount": "1"}, ["コメント"]
+
+    def fake_classify_comments_batch(channel_name, title, comments, api_key):
+        assert channel_name == "テストチャンネル"
+        assert comments == ["コメント"]
+        assert api_key == "gemini-key"
+        classification_calls.append(title)
+        return {
+            "Euphoria": 1,
+            "Fear": 0,
+            "Mockery": 0,
+            "Anger": 0,
+            "Calm": 0,
+            "comment_details": [],
+        }
+
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_stats_and_comments",
+        fake_get_video_stats_and_comments,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.classify_comments_batch",
+        fake_classify_comments_batch,
+    )
+
+    incremental_results = scan_channels(
+        "youtube-key",
+        "gemini-key",
+        gemini_request_interval=0,
+    )
+    assert [record["video_id"] for record in incremental_results] == ["new-video"]
+    assert exclude_calls == [{"saved-video"}]
+    assert stats_calls == ["new-video"]
+    assert classification_calls == ["動画 new-video"]
+
+    stats_calls.clear()
+    classification_calls.clear()
+    refreshed_results = scan_channels(
+        "youtube-key",
+        "gemini-key",
+        force_refresh=True,
+        gemini_request_interval=0,
+    )
+    assert [record["video_id"] for record in refreshed_results] == [
+        "saved-video",
+        "new-video",
+    ]
+    assert exclude_calls == [{"saved-video"}, set()]
+    assert stats_calls == ["saved-video", "new-video"]
+    assert classification_calls == ["動画 saved-video", "動画 new-video"]
+
+
+def test_scan_keeps_successful_videos_when_another_video_fails(
+    monkeypatch,
+    tmp_path,
+):
+    history_path = tmp_path / "sentiment_history.csv"
+    monkeypatch.setattr("youtube_sentiment.HISTORY_PATH", history_path)
+    monkeypatch.setattr(
+        "youtube_sentiment.CHANNELS",
+        {
+            "bull_asakura": {
+                "name": "テストチャンネル",
+                "channel_id": "UCtest-channel-id",
+            }
+        },
+    )
+
+    def fake_get_recent_videos(channel_id, api_key, days, exclude_video_ids):
+        assert channel_id == "UCtest-channel-id"
+        assert api_key == "youtube-key"
+        assert days == 30
+        assert exclude_video_ids == set()
+        return [
+            {
+                "video_id": video_id,
+                "title": f"動画 {video_id}",
+                "published_at": "2026-01-01T01:00:00Z",
+            }
+            for video_id in ("failed-video", "successful-video")
+        ]
+
+    def fake_get_video_stats_and_comments(video_id, api_key, max_comments):
+        assert api_key == "youtube-key"
+        assert max_comments == 30
+        if video_id == "failed-video":
+            raise YouTubeSentimentError("一時的なAPIエラー")
+        return {"viewCount": "100", "commentCount": "1"}, ["コメント"]
+
+    monkeypatch.setattr(
+        "youtube_sentiment.get_recent_videos",
+        fake_get_recent_videos,
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.get_video_stats_and_comments",
+        fake_get_video_stats_and_comments,
+    )
+
+    def fake_classify_comments_batch(channel_name, title, comments, api_key):
+        assert channel_name == "テストチャンネル"
+        assert title == "動画 successful-video"
+        assert comments == ["コメント"]
+        assert api_key == "gemini-key"
+        return {
+            "Euphoria": 1,
+            "Fear": 0,
+            "Mockery": 0,
+            "Anger": 0,
+            "Calm": 0,
+            "comment_details": [],
+        }
+
+    monkeypatch.setattr(
+        "youtube_sentiment.classify_comments_batch",
+        fake_classify_comments_batch,
+    )
+
+    results = scan_channels(
+        "youtube-key",
+        "gemini-key",
+        gemini_request_interval=0,
+    )
+    successful_records = [result for result in results if "error" not in result]
+    status = save_sentiment_history(successful_records, history_path)
+
+    with history_path.open("r", newline="", encoding="utf-8") as history_file:
+        rows = list(csv.DictReader(history_file))
+
+    assert [result["video_id"] for result in results if "error" in result] == [
+        "failed-video"
+    ]
+    assert [row["video_id"] for row in rows] == ["successful-video"]
+    assert status == {"added": 1, "updated": 0, "total": 1}
 
 
 def _history_record(
@@ -286,12 +586,89 @@ def test_fetch_json_logs_first_500_characters_for_non_json_youtube_error(
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
 
+    def fake_sleep(seconds):
+        assert seconds > 0
+
+    monkeypatch.setattr("youtube_sentiment.time.sleep", fake_sleep)
+
     with pytest.raises(YouTubeSentimentError):
         fetch_json("https://www.googleapis.com/youtube/v3/videos?key=test-key")
 
     output = capsys.readouterr().out
     assert "non-JSON response: " + "x" * 500 in output
     assert "x" * 501 not in output
+
+
+def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
+    calls = []
+    delays = []
+
+    class FakeResponse:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return exc_type is None and exc_value is None and traceback is None
+
+    def fake_urlopen(request, timeout):
+        assert timeout == 30
+        calls.append(request.full_url)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError(
+                request.full_url,
+                429,
+                "Too Many Requests",
+                {},
+                io.BytesIO(b"rate limited"),
+            )
+        return FakeResponse()
+
+    monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+
+    result = fetch_json("https://generativelanguage.googleapis.com/test")
+
+    assert result == {"ok": True}
+    assert len(calls) == 3
+    assert delays == [1.0, 2.0]
+
+
+def test_fetch_json_retries_connection_errors(monkeypatch):
+    calls = []
+    delays = []
+
+    class FakeResponse:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return exc_type is None and exc_value is None and traceback is None
+
+    def fake_urlopen(request, timeout):
+        assert timeout == 30
+        calls.append(request.full_url)
+        if len(calls) == 1:
+            raise urllib.error.URLError("temporary connection failure")
+        return FakeResponse()
+
+    monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+
+    result = fetch_json("https://generativelanguage.googleapis.com/test")
+
+    assert result == {"ok": True}
+    assert len(calls) == 2
+    assert delays == [1.0]
 
 
 def test_get_latest_video(monkeypatch):
@@ -320,6 +697,105 @@ def test_get_latest_video(monkeypatch):
 
     assert result["video_id"] == "video-1"
     assert "playlistId=UUtest-channel-id" in captured["url"]
+
+
+def test_get_recent_videos_filters_to_public_videos_in_date_window(monkeypatch):
+    responses = [
+        {
+            "items": [
+                {
+                    "snippet": {
+                        "resourceId": {"videoId": "video-1"},
+                        "title": "playlist title 1",
+                        "publishedAt": "2026-01-30T00:00:00Z",
+                    }
+                },
+                {
+                    "snippet": {
+                        "resourceId": {"videoId": "video-2"},
+                        "title": "playlist title 2",
+                        "publishedAt": "2026-01-29T00:00:00Z",
+                    }
+                },
+                {
+                    "snippet": {
+                        "resourceId": {"videoId": "old-video"},
+                        "title": "古い動画",
+                        "publishedAt": "2026-01-01T11:59:59Z",
+                    }
+                },
+            ]
+        },
+        {
+            "items": [
+                {
+                    "id": "video-1",
+                    "snippet": {
+                        "title": "公開動画1",
+                        "publishedAt": "2026-01-30T00:00:00Z",
+                    },
+                    "status": {"privacyStatus": "public"},
+                },
+                {
+                    "id": "video-2",
+                    "snippet": {
+                        "title": "限定公開動画",
+                        "publishedAt": "2026-01-29T00:00:00Z",
+                    },
+                    "status": {"privacyStatus": "unlisted"},
+                },
+            ]
+        },
+    ]
+    monkeypatch.setattr("youtube_sentiment.fetch_json", lambda url: responses.pop(0))
+
+    videos = get_recent_videos(
+        "UCtest-channel-id",
+        "youtube-key",
+        days=30,
+        now=datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc),
+    )
+
+    assert videos == [
+        {
+            "video_id": "video-1",
+            "title": "公開動画1",
+            "published_at": "2026-01-30T00:00:00Z",
+        }
+    ]
+    assert responses == []
+
+
+def test_get_recent_videos_skips_metadata_lookup_for_saved_ids(monkeypatch):
+    calls = []
+
+    def fake_fetch_json(url):
+        calls.append(url)
+        return {
+            "items": [
+                {
+                    "snippet": {
+                        "resourceId": {"videoId": "saved-video"},
+                        "title": "保存済み動画",
+                        "publishedAt": "2026-01-30T00:00:00Z",
+                    }
+                }
+            ]
+        }
+
+    monkeypatch.setattr("youtube_sentiment.fetch_json", fake_fetch_json)
+
+    videos = get_recent_videos(
+        "UCtest-channel-id",
+        "youtube-key",
+        days=30,
+        now=datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc),
+        exclude_video_ids={"saved-video"},
+    )
+
+    assert videos == []
+    assert len(calls) == 1
+    assert "playlistItems" in calls[0]
 
 
 def test_get_video_stats_and_comments(monkeypatch):

@@ -87,12 +87,35 @@ if app_mode == APP_MODE_YOUTUBE:
 
     from youtube_sentiment import (
         EMOTION_KEYS,
+        HISTORY_PATH,
         YouTubeSentimentError,
         save_sentiment_history,
         scan_channels,
     )
 
     st.title("YouTubeセンチメントスキャン")
+    with st.expander("ℹ️ 指標・感情ラベルの見方", expanded=False):
+        st.markdown(
+            """
+            **算出指標**（分類数は5つの感情ラベルに分類されたコメントの合計です）
+
+            | 指標 | 計算式・範囲 | 読み方 |
+            | --- | --- | --- |
+            | ネットセンチメント (`net_sentiment`) | `(Euphoria - Fear) / 分類数 × 100`（-100%〜+100%） | 強気（熱狂）と弱気（恐怖）の差し引きバランスです。プラスは楽観・過熱、マイナスは悲観・恐怖への傾きを示します。 |
+            | 摩擦指数 (`friction_index`) | `(Mockery + Anger) / 分類数 × 100`（0%〜100%） | 冷笑や怒りなど、コメント欄の荒れ具合・不信感・意見対立の強さを示します。 |
+            | 感情密度 (`emotional_density`) | `(Euphoria + Fear + Mockery + Anger) / 分類数 × 100`（0%〜100%） | Calm以外の感情が占める割合で、視聴者の熱量・感情的な揺さぶられ度合いを示します。 |
+
+            **感情ラベル**
+
+            | ラベル | 意味 |
+            | --- | --- |
+            | `Euphoria`（熱狂・強気） | 上昇期待・買い意欲・強気な盛り上がり |
+            | `Fear`（恐怖・弱気） | 暴落警戒・不安・悲観ムード |
+            | `Mockery`（冷笑・皮肉） | 予想や相場へのツッコミ・皮肉・呆れ |
+            | `Anger`（怒り・不満） | 急落や市場環境・銘柄等への憤りや不満 |
+            | `Calm`（冷静・中立） | 客観的な分析や淡々とした感想など、感情の偏りがない状態 |
+            """
+        )
     youtube_api_key = os.environ.get("YOUTUBE_API_KEY", "")
     GEMINI_API_KEY = get_gemini_api_key()
 
@@ -101,156 +124,78 @@ if app_mode == APP_MODE_YOUTUBE:
     if not GEMINI_API_KEY:
         st.error("GEMINI_API_KEYが設定されていません。.envを確認してください。")
 
-    max_comments = st.slider("コメント取得件数", 10, 100, 30, 10)
+    scan_days = st.slider("対象期間（日）", 1, 365, 30)
+    max_comments = st.slider("動画ごとのコメント取得件数", 10, 100, 30, 10)
+    force_refresh = st.checkbox(
+        "保存済み動画も再分析する",
+        value=False,
+        help="オンにすると、履歴CSVにある動画もAPI取得・分類し直します。",
+    )
     if st.button("センチメントをスキャン", type="primary", use_container_width=True):
         if not youtube_api_key or not GEMINI_API_KEY:
             st.stop()
-        with st.spinner("YouTube動画とコメントを取得し、Geminiで分類中..."):
+        with st.spinner(
+            f"直近{scan_days}日間のYouTube動画とコメントを取得し、Geminiで分類中..."
+        ):
             try:
                 results = scan_channels(
                     youtube_api_key,
                     GEMINI_API_KEY,
                     max_comments=max_comments,
+                    days=scan_days,
+                    force_refresh=force_refresh,
                 )
-            except YouTubeSentimentError as exc:
+            except (YouTubeSentimentError, OSError, ValueError) as exc:
                 st.error(str(exc))
                 st.stop()
 
         history_records = [result for result in results if "error" not in result]
         try:
             history_status = save_sentiment_history(history_records)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             st.error(f"センチメント履歴を保存できませんでした: {exc}")
-        else:
-            st.caption(
-                "履歴保存: "
-                f"新規 {history_status['added']} 件 / "
-                f"更新 {history_status['updated']} 件 "
-                f"(合計 {history_status['total']} 件)"
-            )
+            st.stop()
 
-        rows = []
-        for result in results:
-            if "error" in result:
-                st.warning(f"{result['name']}: {result['error']}")
-                continue
+        st.success("センチメント履歴をCSVへ保存しました。")
+        st.caption(f"保存先: {HISTORY_PATH}")
+        status_columns = st.columns(3)
+        status_columns[0].metric("新規保存", history_status["added"])
+        status_columns[1].metric("更新", history_status["updated"])
+        status_columns[2].metric("CSV合計", history_status["total"])
 
-            stats = result["stats"]
-            emotions = result["emotions"]
-            metrics = result["metrics"]
-            st.subheader(result["name"])
-            st.caption(f"{result['title']}（{result['published_at']}）")
-            c1, c2, c3 = st.columns(3)
-            c1.metric("再生数", f"{int(stats.get('viewCount', 0)):,.0f}")
-            c2.metric("コメント総数", f"{int(stats.get('commentCount', 0)):,.0f}")
-            c3.metric("分類コメント数", result["comment_count"])
+        failed_results = [result for result in results if "error" in result]
+        if failed_results:
+            st.warning(f"取得・分析できなかったチャンネル: {len(failed_results)}")
+            for result in failed_results:
+                st.caption(f"{result['name']}: {result['error']}")
 
-            metric_columns = st.columns(3)
-            metric_columns[0].metric(
-                "Net Sentiment",
-                f"{metrics['net_sentiment']:.1f}%",
-            )
-            metric_columns[1].metric(
-                "Friction Index",
-                f"{metrics['friction_index']:.1f}%",
-            )
-            metric_columns[2].metric(
-                "Emotional Density",
-                f"{metrics['emotional_density']:.1f}%",
-            )
-
-            emotion_colors = {
-                "Euphoria": "#e45756",
-                "Fear": "#4c78a8",
-                "Mockery": "#b279a2",
-                "Anger": "#f58518",
-                "Calm": "#72b7b2",
-            }
-            chart = go.Figure(
-                go.Bar(
-                    x=[emotions[key] for key in EMOTION_KEYS],
-                    y=list(EMOTION_KEYS),
-                    orientation="h",
-                    marker_color=[emotion_colors[key] for key in EMOTION_KEYS],
-                    text=[emotions[key] for key in EMOTION_KEYS],
-                    textposition="auto",
-                )
-            )
-            chart.update_layout(
-                height=260,
-                margin=dict(l=20, r=20, t=10, b=10),
-                xaxis_title="コメント数",
-                yaxis=dict(
-                    categoryorder="array",
-                    categoryarray=list(EMOTION_KEYS),
-                    autorange="reversed",
-                ),
-                showlegend=False,
-            )
-            st.plotly_chart(chart, use_container_width=True)
-
-            with st.expander("💬 コメント分類明細を確認"):
-                comment_details = result.get("comment_details", [])
-                if comment_details:
-                    label_filter = st.selectbox(
-                        "感情ラベルで絞り込む",
-                        options=("すべて", *EMOTION_KEYS),
-                        key=f"comment-label-{result['channel_id']}",
-                    )
-                    detail_rows = [
-                        {
-                            "番号": detail["index"],
-                            "コメント本文": detail["text"],
-                            "判定ラベル": detail["label"],
-                            "判定理由": detail["reason"],
-                        }
-                        for detail in comment_details
-                        if label_filter == "すべて"
-                        or detail["label"] == label_filter
-                    ]
-                    st.dataframe(
-                        pd.DataFrame(detail_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                        column_config={
-                            "番号": st.column_config.NumberColumn(width="small"),
-                            "コメント本文": st.column_config.TextColumn(width="large"),
-                            "判定ラベル": st.column_config.TextColumn(width="small"),
-                            "判定理由": st.column_config.TextColumn(width="medium"),
-                        },
-                    )
-                else:
-                    st.caption("分類可能なコメントはありません。")
-
-            rows.append(
+        if history_records:
+            st.subheader(f"今回保存した動画レコード（{len(history_records)}件）")
+            rows = [
                 {
-                    "チャンネル": result["name"],
-                    "Net Sentiment (%)": metrics["net_sentiment"],
-                    "Friction Index (%)": metrics["friction_index"],
-                    "Emotional Density (%)": metrics["emotional_density"],
-                    **{key: emotions[key] for key in EMOTION_KEYS},
+                    "公開日（JST）": record["published_date"],
+                    "チャンネル": record["channel_name"],
+                    "動画タイトル": record["video_title"],
+                    "Video ID": record["video_id"],
+                    "スキャン日時": record["scanned_at"],
+                    "分類数": record["sample_count"],
+                    **{key: record[key] for key in EMOTION_KEYS},
+                    "Net Sentiment": record["net_sentiment"],
+                    "Friction Index": record["friction_index"],
+                    "Emotional Density": record["emotional_density"],
                 }
+                for record in history_records
+            ]
+            st.dataframe(
+                pd.DataFrame(rows),
+                use_container_width=True,
+                hide_index=True,
             )
-        if rows:
-            st.subheader("チャンネル比較")
-            comparison = pd.DataFrame(rows).style
-            comparison = comparison.set_properties(
-                subset=["Net Sentiment (%)"],
-                **{"background-color": "#e5f4e3"},
-            ).set_properties(
-                subset=["Friction Index (%)"],
-                **{"background-color": "#fff0dc"},
-            ).set_properties(
-                subset=["Emotional Density (%)"],
-                **{"background-color": "#eee8fa"},
-            ).set_properties(
-                subset=["Euphoria"],
-                **{"background-color": "#fde2e2"},
-            ).set_properties(
-                subset=["Fear"],
-                **{"background-color": "#e3efff"},
+        else:
+            st.info(
+                "今回追加で保存する動画はありませんでした。"
+                "保存済み動画はスキップされます。"
             )
-            st.dataframe(comparison, use_container_width=True, hide_index=True)
     st.stop()
 
 GEMINI_API_KEY = get_gemini_api_key()
