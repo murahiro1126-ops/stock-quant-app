@@ -1,7 +1,7 @@
 import csv
 import io
 import urllib.error
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 
 import pytest
@@ -14,11 +14,15 @@ from youtube_sentiment import (
     filter_channel_videos,
     get_latest_video,
     get_recent_videos,
+    get_video_comments,
+    get_video_stats,
     get_video_stats_and_comments,
     filter_channel_videos,
+    load_sentiment_history,
     save_sentiment_history,
     scan_channels,
     summarize_scan_errors,
+    summarize_scan_errors_by_reason,
     to_jst_published_date,
 )
 
@@ -243,6 +247,71 @@ def test_scan_channels_returns_timeseries_fields(monkeypatch, tmp_path):
     assert result["comment_total_youtube"] == 9
     assert result["sample_count"] == 1
     assert isinstance(result["net_sentiment"], float)
+
+
+def test_scan_channels_passes_requested_date_range(monkeypatch, tmp_path):
+    start_date = date(2026, 1, 1)
+    end_date = date(2026, 1, 7)
+    monkeypatch.setattr(
+        "youtube_sentiment.HISTORY_PATH",
+        tmp_path / "scan-history.csv",
+    )
+    monkeypatch.setattr(
+        "youtube_sentiment.CHANNELS",
+        {
+            "bear_buffett": {
+                "name": "テストチャンネル",
+                "channel_id": "UCtest-channel-id",
+            }
+        },
+    )
+    captured = {}
+
+    def fake_get_recent_videos(
+        channel_id,
+        api_key,
+        days,
+        exclude_video_ids,
+        start_date,
+        end_date,
+    ):
+        captured.update(
+            {
+                "start_date": start_date,
+                "end_date": end_date,
+                "exclude_video_ids": exclude_video_ids,
+            }
+        )
+        return []
+
+    monkeypatch.setattr(
+        "youtube_sentiment.get_recent_videos",
+        fake_get_recent_videos,
+    )
+
+    results = scan_channels(
+        "youtube-key",
+        "gemini-key",
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+    assert captured == {
+        "start_date": start_date,
+        "end_date": end_date,
+        "exclude_video_ids": set(),
+    }
+    assert "指定期間（2026-01-01〜2026-01-07）" in results[0]["error"]
+
+
+def test_scan_channels_rejects_reversed_date_range():
+    with pytest.raises(ValueError, match="開始日は終了日以前"):
+        scan_channels(
+            "youtube-key",
+            "gemini-key",
+            start_date=date(2026, 1, 8),
+            end_date=date(2026, 1, 7),
+        )
 
 
 def test_asakura_scan_classifies_only_highest_view_video_per_jst_day(
@@ -560,29 +629,61 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
         },
     )
 
-    def fake_get_recent_videos(channel_id, api_key, days, exclude_video_ids):
+    def fake_get_recent_videos(
+        channel_id,
+        api_key,
+        days,
+        exclude_video_ids,
+        on_retry=None,
+        on_progress=None,
+    ):
         assert channel_id == "UCtest-channel-id"
         assert api_key == "youtube-key"
         assert days == 30
         assert exclude_video_ids == set()
-        return [
+        videos = [
             {
                 "video_id": video_id,
                 "title": f"動画 {video_id}",
                 "published_at": "2026-01-01T01:00:00Z",
             }
-            for video_id in ("failed-video", "successful-video")
+            for video_id in ("successful-video", "failed-video")
         ]
+        if on_progress is not None:
+            for video in videos:
+                on_progress(
+                    {
+                        "event": "discover",
+                        "video_id": video["video_id"],
+                        "video_title": video["title"],
+                        "published_date": "2026-01-01",
+                    }
+                )
+        return videos
 
-    def fake_get_video_stats(video_id, api_key):
+    def fake_get_video_stats(video_id, api_key, on_retry=None):
         assert api_key == "youtube-key"
-        if video_id == "failed-video":
-            raise YouTubeSentimentError("一時的なAPIエラー")
         return {"viewCount": "100", "commentCount": "1"}
 
-    def fake_get_video_comments(video_id, api_key, max_comments):
+    def fake_get_video_comments(
+        video_id,
+        api_key,
+        max_comments,
+        on_retry=None,
+    ):
         assert api_key == "youtube-key"
         assert max_comments == 30
+        if video_id == "failed-video":
+            with history_path.open(
+                "r",
+                newline="",
+                encoding="utf-8",
+            ) as history_file:
+                saved_rows = list(csv.DictReader(history_file))
+            assert [row["video_id"] for row in saved_rows] == [
+                "successful-video"
+            ]
+            raise YouTubeSentimentError("一時的なAPIエラー")
         return ["コメント"]
 
     monkeypatch.setattr(
@@ -598,7 +699,13 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
         fake_get_video_comments,
     )
 
-    def fake_classify_comments_batch(channel_name, title, comments, api_key):
+    def fake_classify_comments_batch(
+        channel_name,
+        title,
+        comments,
+        api_key,
+        on_retry=None,
+    ):
         assert channel_name == "テストチャンネル"
         assert title == "動画 successful-video"
         assert comments == ["コメント"]
@@ -617,13 +724,23 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
         fake_classify_comments_batch,
     )
 
+    progress_status = {"added": 0, "updated": 0, "total": 0}
+    progress_events = []
+
+    def save_progress(record):
+        status = save_sentiment_history([record], history_path)
+        progress_status["added"] += status["added"]
+        progress_status["updated"] += status["updated"]
+        progress_status["total"] = status["total"]
+
     results = scan_channels(
         "youtube-key",
         "gemini-key",
         gemini_request_interval=0,
+        on_success=save_progress,
+        on_progress=progress_events.append,
     )
-    successful_records = [result for result in results if "error" not in result]
-    status = save_sentiment_history(successful_records, history_path)
+    status = progress_status
 
     with history_path.open("r", newline="", encoding="utf-8") as history_file:
         rows = list(csv.DictReader(history_file))
@@ -633,6 +750,12 @@ def test_scan_keeps_successful_videos_when_another_video_fails(
     ]
     assert [row["video_id"] for row in rows] == ["successful-video"]
     assert status == {"added": 1, "updated": 0, "total": 1}
+    completed = progress_events[-1]
+    assert completed["event"] == "complete"
+    assert completed["total"] == 2
+    assert completed["completed"] == 2
+    assert completed["success"] == 1
+    assert completed["failed"] == 1
 
 
 def _history_record(
@@ -703,6 +826,32 @@ def test_save_sentiment_history_upserts_and_sorts_records(tmp_path):
     assert rows[1]["net_sentiment"] == "50.0"
 
 
+def test_load_sentiment_history_returns_all_saved_records(tmp_path):
+    history_path = tmp_path / "sentiment_history.csv"
+    assert load_sentiment_history(history_path) == []
+
+    older = _history_record(
+        "video-older",
+        "2026-01-01",
+        "2026-01-02T10:00:00+09:00",
+    )
+    newer = _history_record(
+        "video-newer",
+        "2026-01-03",
+        "2026-01-04T10:00:00+09:00",
+    )
+    save_sentiment_history([older, newer], history_path)
+
+    records = load_sentiment_history(history_path)
+
+    assert [record["video_id"] for record in records] == [
+        "video-older",
+        "video-newer",
+    ]
+    assert records[0]["published_date"] == "2026-01-01"
+    assert records[1]["sample_count"] == "3"
+
+
 def test_summarize_scan_errors_groups_repeated_channel_reasons():
     assert summarize_scan_errors(
         [
@@ -749,6 +898,109 @@ def test_fetch_json_logs_youtube_error_details_without_api_key(monkeypatch, caps
     assert "key=" not in output
 
 
+def test_summarize_scan_errors_by_reason_aggregates_across_channels():
+    youtube_stats_error = (
+        "YouTube統計取得: YouTube Data APIのリクエストに失敗しました"
+        "（HTTP 429）"
+    )
+    gemini_error = (
+        "Gemini感情分類: Gemini APIのリクエストに失敗しました（HTTP 429）"
+    )
+
+    assert summarize_scan_errors_by_reason(
+        [
+            {"name": "チャンネルA", "error": youtube_stats_error},
+            {"name": "チャンネルB", "error": youtube_stats_error},
+            {"name": "チャンネルA", "error": gemini_error},
+        ]
+    ) == [(youtube_stats_error, 2), (gemini_error, 1)]
+
+
+@pytest.mark.parametrize(
+    ("url", "api_name"),
+    [
+        ("https://www.googleapis.com/youtube/v3/videos", "YouTube Data API"),
+        ("https://generativelanguage.googleapis.com/test", "Gemini API"),
+    ],
+)
+def test_fetch_json_terminal_http_error_identifies_api(
+    monkeypatch,
+    url,
+    api_name,
+):
+    def fake_urlopen(request, timeout):
+        raise urllib.error.HTTPError(
+            request.full_url,
+            429,
+            "Too Many Requests",
+            {},
+            io.BytesIO(b'{"error":"rate limited"}'),
+        )
+
+    monkeypatch.setattr("youtube_sentiment.API_MAX_RETRIES", 0)
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
+    monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+
+    with pytest.raises(YouTubeSentimentError) as exc_info:
+        fetch_json(url)
+
+    assert api_name in str(exc_info.value)
+    assert "HTTP 429" in str(exc_info.value)
+
+
+def test_get_video_stats_error_identifies_youtube_stage(monkeypatch):
+    def fake_fetch_json(url):
+        raise YouTubeSentimentError(
+            "YouTube Data APIのリクエストに失敗しました（HTTP 429）"
+        )
+
+    monkeypatch.setattr("youtube_sentiment.fetch_json", fake_fetch_json)
+
+    with pytest.raises(YouTubeSentimentError) as exc_info:
+        get_video_stats("video-1", "youtube-key")
+
+    assert "YouTube統計取得" in str(exc_info.value)
+    assert "YouTube Data API" in str(exc_info.value)
+    assert "HTTP 429" in str(exc_info.value)
+
+
+def test_get_video_comments_error_identifies_youtube_stage(monkeypatch):
+    def fake_fetch_json(url):
+        raise YouTubeSentimentError(
+            "YouTube Data APIのリクエストに失敗しました（HTTP 429）"
+        )
+
+    monkeypatch.setattr("youtube_sentiment.fetch_json", fake_fetch_json)
+
+    with pytest.raises(YouTubeSentimentError) as exc_info:
+        get_video_comments("video-1", "youtube-key")
+
+    assert "YouTubeコメント取得" in str(exc_info.value)
+    assert "YouTube Data API" in str(exc_info.value)
+    assert "HTTP 429" in str(exc_info.value)
+
+
+def test_classify_comments_error_identifies_gemini_stage(monkeypatch):
+    def fake_fetch_json(url, payload):
+        raise YouTubeSentimentError(
+            "Gemini APIのリクエストに失敗しました（HTTP 429）"
+        )
+
+    monkeypatch.setattr("youtube_sentiment.fetch_json", fake_fetch_json)
+
+    with pytest.raises(YouTubeSentimentError) as exc_info:
+        classify_comments_batch(
+            "テストチャンネル",
+            "テスト動画",
+            ["テストコメント"],
+            "gemini-key",
+        )
+
+    assert "Gemini感情分類" in str(exc_info.value)
+    assert "Gemini API" in str(exc_info.value)
+    assert "HTTP 429" in str(exc_info.value)
+
+
 def test_fetch_json_logs_first_500_characters_for_non_json_youtube_error(
     monkeypatch,
     capsys,
@@ -783,6 +1035,7 @@ def test_fetch_json_logs_first_500_characters_for_non_json_youtube_error(
 def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
     calls = []
     delays = []
+    retry_events = []
 
     class FakeResponse:
         status = 200
@@ -799,7 +1052,7 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
     def fake_urlopen(request, timeout):
         assert timeout == 30
         calls.append(request.full_url)
-        if len(calls) < 3:
+        if len(calls) < 5:
             raise urllib.error.HTTPError(
                 request.full_url,
                 429,
@@ -813,11 +1066,16 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
     monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
     monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
-    result = fetch_json("https://generativelanguage.googleapis.com/test")
+    result = fetch_json(
+        "https://generativelanguage.googleapis.com/test",
+        on_retry=retry_events.append,
+    )
 
     assert result == {"ok": True}
-    assert len(calls) == 3
-    assert delays == [1.0, 2.0]
+    assert len(calls) == 5
+    assert delays == [1.0, 2.0, 4.0, 8.0]
+    assert [event["http_status"] for event in retry_events] == [429] * 4
+    assert [event["delay_seconds"] for event in retry_events] == delays
 
 
 def test_fetch_json_retries_connection_errors(monkeypatch):
@@ -988,8 +1246,57 @@ def test_get_recent_videos_filters_to_public_videos_in_date_window(monkeypatch):
     assert responses == []
 
 
+def test_get_recent_videos_filters_inclusive_jst_date_range(monkeypatch):
+    playlist_items = [
+        ("after-end", "2026-01-03T15:00:00Z"),
+        ("on-end", "2026-01-03T14:59:59Z"),
+        ("on-start", "2025-12-31T15:00:00Z"),
+        ("before-start", "2025-12-31T14:59:59Z"),
+    ]
+    responses = [
+        {
+            "items": [
+                {
+                    "snippet": {
+                        "resourceId": {"videoId": video_id},
+                        "title": video_id,
+                        "publishedAt": published_at,
+                    }
+                }
+                for video_id, published_at in playlist_items
+            ]
+        },
+        {
+            "items": [
+                {
+                    "id": video_id,
+                    "snippet": {
+                        "title": video_id,
+                        "publishedAt": published_at,
+                    },
+                    "status": {"privacyStatus": "public"},
+                }
+                for video_id, published_at in playlist_items
+                if video_id in {"on-end", "on-start"}
+            ]
+        },
+    ]
+    monkeypatch.setattr("youtube_sentiment.fetch_json", lambda url: responses.pop(0))
+
+    videos = get_recent_videos(
+        "UCtest-channel-id",
+        "youtube-key",
+        start_date=date(2026, 1, 1),
+        end_date=date(2026, 1, 3),
+    )
+
+    assert [video["video_id"] for video in videos] == ["on-end", "on-start"]
+    assert responses == []
+
+
 def test_get_recent_videos_skips_metadata_lookup_for_saved_ids(monkeypatch):
     calls = []
+    progress_events = []
 
     def fake_fetch_json(url):
         calls.append(url)
@@ -1013,11 +1320,17 @@ def test_get_recent_videos_skips_metadata_lookup_for_saved_ids(monkeypatch):
         days=30,
         now=datetime(2026, 1, 31, 12, 0, tzinfo=timezone.utc),
         exclude_video_ids={"saved-video"},
+        on_progress=progress_events.append,
     )
 
     assert videos == []
     assert len(calls) == 1
     assert "playlistItems" in calls[0]
+    assert [event["event"] for event in progress_events] == [
+        "discover",
+        "skip",
+    ]
+    assert progress_events[-1]["reason"] == "履歴CSVに保存済み"
 
 
 def test_get_video_stats_and_comments(monkeypatch):

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -88,10 +89,13 @@ if app_mode == APP_MODE_YOUTUBE:
     from youtube_sentiment import (
         EMOTION_KEYS,
         HISTORY_PATH,
+        JST,
         YouTubeSentimentError,
+        load_sentiment_history,
         save_sentiment_history,
         scan_channels,
         summarize_scan_errors,
+        summarize_scan_errors_by_reason,
     )
 
     st.title("YouTubeセンチメントスキャン")
@@ -125,37 +129,124 @@ if app_mode == APP_MODE_YOUTUBE:
     if not GEMINI_API_KEY:
         st.error("GEMINI_API_KEYが設定されていません。.envを確認してください。")
 
-    scan_days = st.slider("対象期間（日）", 1, 365, 30)
+    today = datetime.now(JST).date()
+    date_columns = st.columns(2)
+    with date_columns[0]:
+        start_date = st.date_input(
+            "開始日",
+            value=today - timedelta(days=6),
+            max_value=today,
+        )
+    with date_columns[1]:
+        end_date = st.date_input(
+            "終了日",
+            value=today,
+            max_value=today,
+        )
+    invalid_date_range = start_date > end_date
+    if invalid_date_range:
+        st.warning("開始日は終了日以前の日付を指定してください。")
+
     max_comments = st.slider("動画ごとのコメント取得件数", 10, 100, 30, 10)
     force_refresh = st.checkbox(
         "保存済み動画も再分析する",
         value=False,
         help="オンにすると、履歴CSVにある動画もAPI取得・分類し直します。",
     )
-    if st.button("センチメントをスキャン", type="primary", use_container_width=True):
+    if st.button(
+        "センチメントをスキャン",
+        type="primary",
+        use_container_width=True,
+        disabled=invalid_date_range,
+    ):
         if not youtube_api_key or not GEMINI_API_KEY:
             st.stop()
+        progress_bar = st.progress(0.0, text="スキャンを準備しています")
+        status_placeholder = st.empty()
+        counts_placeholder = st.empty()
+        progress_status = {"added": 0, "updated": 0, "total": 0}
+        saved_records_count = [0]
+
+        def save_progress(record):
+            status = save_sentiment_history([record])
+            progress_status["added"] += status["added"]
+            progress_status["updated"] += status["updated"]
+            progress_status["total"] = status["total"]
+            saved_records_count[0] += 1
+
+        def update_scan_progress(event):
+            total = event["total"]
+            completed = event["completed"]
+            fraction = completed / total if total else 0.0
+            if event["event"] == "complete":
+                fraction = 1.0
+            progress_bar.progress(
+                min(fraction, 1.0),
+                text=f"処理済み {completed} / {total} 件",
+            )
+
+            if event["event"] == "retry":
+                http_status = event.get("http_status")
+                retry_reason = (
+                    f"HTTP {http_status}"
+                    if http_status is not None
+                    else str(event.get("error", "接続エラー"))
+                )
+                status_text = (
+                    f"{retry_reason}。{event['delay_seconds']:.1f}秒待機後、"
+                    f"再試行 {event['attempt']} / {event['max_retries']}"
+                )
+            else:
+                status_text = (
+                    event.get("status")
+                    or event.get("reason")
+                    or {
+                        "discover": "対象動画を確認中",
+                        "success": "分析完了",
+                        "skip": "スキップ",
+                        "failure": "失敗",
+                        "complete": "スキャン完了",
+                    }.get(event["event"], "処理中")
+                )
+
+            context = [
+                event.get("channel_name", ""),
+                event.get("published_date", ""),
+                event.get("video_title", ""),
+            ]
+            context_text = " / ".join(value for value in context if value)
+            status_placeholder.caption(
+                f"{context_text} — {status_text}" if context_text else status_text
+            )
+            counts_placeholder.caption(
+                f"成功 {event['success']}件 / "
+                f"スキップ {event['skipped']}件 / "
+                f"失敗 {event['failed']}件"
+            )
+
         with st.spinner(
-            f"直近{scan_days}日間のYouTube動画とコメントを取得し、Geminiで分類中..."
+            f"{start_date}〜{end_date}のYouTube動画とコメントを取得し、"
+            "Geminiで分類中..."
         ):
             try:
                 results = scan_channels(
                     youtube_api_key,
                     GEMINI_API_KEY,
                     max_comments=max_comments,
-                    days=scan_days,
                     force_refresh=force_refresh,
+                    start_date=start_date,
+                    end_date=end_date,
+                    on_success=save_progress,
+                    on_progress=update_scan_progress,
+                )
+                history_status = (
+                    progress_status
+                    if saved_records_count[0]
+                    else save_sentiment_history([])
                 )
             except (YouTubeSentimentError, OSError, ValueError) as exc:
                 st.error(str(exc))
                 st.stop()
-
-        history_records = [result for result in results if "error" not in result]
-        try:
-            history_status = save_sentiment_history(history_records)
-        except (OSError, ValueError) as exc:
-            st.error(f"センチメント履歴を保存できませんでした: {exc}")
-            st.stop()
 
         st.success("センチメント履歴をCSVへ保存しました。")
         st.caption(f"保存先: {HISTORY_PATH}")
@@ -171,39 +262,66 @@ if app_mode == APP_MODE_YOUTUBE:
                 f"取得・分析に失敗した動画・チャンネル: {failure_count}件 "
                 f"（{len({channel for channel, _, _ in failure_groups})}チャンネル）"
             )
+            st.caption("API・処理段階別")
+            for error, count in summarize_scan_errors_by_reason(results)[:5]:
+                st.caption(f"{error}（{count}件）")
+            st.caption("チャンネル別詳細")
             for channel, error, count in failure_groups[:5]:
                 suffix = f"（{count}件）" if count > 1 else ""
                 st.caption(f"{channel}: {error}{suffix}")
             if len(failure_groups) > 5:
                 st.caption(f"ほか{len(failure_groups) - 5}種類の失敗")
 
-        if history_records:
-            st.subheader(f"今回保存した動画レコード（{len(history_records)}件）")
-            rows = [
-                {
-                    "公開日（JST）": record["published_date"],
-                    "チャンネル": record["channel_name"],
-                    "動画タイトル": record["video_title"],
-                    "Video ID": record["video_id"],
-                    "スキャン日時": record["scanned_at"],
-                    "分類数": record["sample_count"],
-                    **{key: record[key] for key in EMOTION_KEYS},
-                    "Net Sentiment": record["net_sentiment"],
-                    "Friction Index": record["friction_index"],
-                    "Emotional Density": record["emotional_density"],
-                }
-                for record in history_records
-            ]
-            st.dataframe(
-                pd.DataFrame(rows),
-                use_container_width=True,
-                hide_index=True,
-            )
-        else:
-            st.info(
-                "今回追加で保存する動画はありませんでした。"
-                "保存済み動画はスキップされます。"
-            )
+    st.subheader("センチメント履歴")
+    history_load_failed = False
+    try:
+        history_records = load_sentiment_history()
+    except (OSError, ValueError) as exc:
+        st.error(f"センチメント履歴を読み込めませんでした: {exc}")
+        history_records = []
+        history_load_failed = True
+
+    if history_records:
+        history_frame = pd.DataFrame(history_records).sort_values(
+            ["published_date", "channel_key", "video_id"],
+            ascending=[False, True, True],
+        )
+        history_frame = history_frame.rename(
+            columns={
+                "published_date": "公開日（JST）",
+                "channel_name": "チャンネル",
+                "video_title": "動画タイトル",
+                "video_id": "Video ID",
+                "scanned_at": "スキャン日時",
+                "sample_count": "分類数",
+                "net_sentiment": "Net Sentiment",
+                "friction_index": "Friction Index",
+                "emotional_density": "Emotional Density",
+            }
+        )
+        history_columns = [
+            "公開日（JST）",
+            "チャンネル",
+            "動画タイトル",
+            "Video ID",
+            "スキャン日時",
+            "分類数",
+            *EMOTION_KEYS,
+            "Net Sentiment",
+            "Friction Index",
+            "Emotional Density",
+        ]
+        history_frame = history_frame[history_columns]
+        st.caption(f"履歴CSVの全{len(history_frame)}件（公開日・新しい順）")
+        st.dataframe(
+            history_frame,
+            width="stretch",
+            height=min(900, max(350, 42 + len(history_frame) * 35)),
+            hide_index=True,
+            alt="過去に保存したYouTubeセンチメント分析の履歴",
+        )
+    elif not history_load_failed:
+        st.info("履歴CSVに表示できるデータがありません。")
     st.stop()
 
 GEMINI_API_KEY = get_gemini_api_key()

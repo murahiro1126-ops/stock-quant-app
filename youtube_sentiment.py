@@ -11,10 +11,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     from dotenv import load_dotenv
@@ -62,13 +62,14 @@ HISTORY_FIELDS = (
     "friction_index",
     "emotional_density",
 )
-API_MAX_RETRIES = 3
+API_MAX_RETRIES = 5
 API_RETRY_BASE_SECONDS = 1.0
-API_RETRY_MAX_SECONDS = 8.0
-API_REQUEST_INTERVAL_SECONDS = 0.25
+API_RETRY_MAX_SECONDS = 60.0
+API_REQUEST_INTERVAL_SECONDS = 0.5
 GEMINI_REQUEST_INTERVAL_SECONDS = 2.0
 _api_request_lock = threading.Lock()
 _last_api_request_at: float | None = None
+ProgressCallback = Callable[[dict[str, Any]], None]
 
 
 class YouTubeSentimentError(RuntimeError):
@@ -81,6 +82,14 @@ def _is_youtube_data_api_url(url: str) -> bool:
         parsed_url.hostname == "www.googleapis.com"
         and parsed_url.path.startswith("/youtube/v3/")
     )
+
+
+def _api_name_for_url(url: str) -> str:
+    if _is_youtube_data_api_url(url):
+        return "YouTube Data API"
+    if urllib.parse.urlsplit(url).hostname == "generativelanguage.googleapis.com":
+        return "Gemini API"
+    return "API"
 
 
 def _redact_youtube_api_key(value: str, url: str) -> str:
@@ -276,6 +285,31 @@ def load_sentiment_history_keys(
     return keys
 
 
+def load_sentiment_history(
+    history_path: str | Path | None = None,
+) -> list[dict[str, str]]:
+    """Load all saved video-level sentiment records from the history CSV."""
+    path = Path(history_path) if history_path is not None else HISTORY_PATH
+    if not path.exists():
+        return []
+
+    with path.open("r", newline="", encoding="utf-8") as history_file:
+        reader = csv.DictReader(history_file)
+        if reader.fieldnames is None or not set(HISTORY_FIELDS) <= set(
+            reader.fieldnames
+        ):
+            raise ValueError("履歴CSVに必要な項目がありません")
+
+        records = []
+        for row in reader:
+            if not row.get("channel_key") or not row.get("video_id"):
+                raise ValueError("履歴CSVに channel_key または video_id がありません")
+            records.append(
+                {field: str(row.get(field) or "") for field in HISTORY_FIELDS}
+            )
+    return records
+
+
 def save_sentiment_history(
     records: list[dict[str, Any]],
     history_path: str | Path | None = None,
@@ -397,6 +431,7 @@ def fetch_json(
     url: str,
     payload: dict[str, Any] | None = None,
     timeout: int = 30,
+    on_retry: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     if payload is None:
         request = urllib.request.Request(url)
@@ -419,7 +454,8 @@ def fetch_json(
                     if _is_youtube_data_api_url(url):
                         _log_youtube_api_error(url, status, response_body)
                     raise YouTubeSentimentError(
-                        f"APIリクエストが失敗しました（HTTP {status}）"
+                        f"{_api_name_for_url(url)}のリクエストに失敗しました"
+                        f"（HTTP {status}）"
                     )
                 try:
                     return json.loads(
@@ -436,8 +472,18 @@ def fetch_json(
                     if exc.headers is not None
                     else None
                 )
+                retry_delay = _retry_delay(attempt, retry_after)
                 exc.close()
-                time.sleep(_retry_delay(attempt, retry_after))
+                if on_retry is not None:
+                    on_retry(
+                        {
+                            "http_status": exc.code,
+                            "attempt": attempt + 1,
+                            "max_retries": API_MAX_RETRIES,
+                            "delay_seconds": retry_delay,
+                        }
+                    )
+                time.sleep(retry_delay)
                 continue
             if _is_youtube_data_api_url(url):
                 error_body = exc.read()
@@ -446,11 +492,23 @@ def fetch_json(
             else:
                 exc.close()
             raise YouTubeSentimentError(
-                f"APIリクエストが失敗しました（HTTP {exc.code}）"
+                f"{_api_name_for_url(url)}のリクエストに失敗しました"
+                f"（HTTP {exc.code}）"
             ) from exc
         except (urllib.error.URLError, TimeoutError) as exc:
             if attempt < API_MAX_RETRIES:
-                time.sleep(_retry_delay(attempt))
+                retry_delay = _retry_delay(attempt)
+                if on_retry is not None:
+                    on_retry(
+                        {
+                            "http_status": None,
+                            "error": type(exc).__name__,
+                            "attempt": attempt + 1,
+                            "max_retries": API_MAX_RETRIES,
+                            "delay_seconds": retry_delay,
+                        }
+                    )
+                time.sleep(retry_delay)
                 continue
             if _is_youtube_data_api_url(url):
                 print(
@@ -458,12 +516,35 @@ def fetch_json(
                     flush=True,
                 )
             raise YouTubeSentimentError(
-                "APIへの接続またはレスポンス解析に失敗しました"
+                f"{_api_name_for_url(url)}への接続に失敗しました"
+                f"（{type(exc).__name__}）"
             ) from exc
         except json.JSONDecodeError as exc:
             raise YouTubeSentimentError(
-                "APIへの接続またはレスポンス解析に失敗しました"
+                f"{_api_name_for_url(url)}のレスポンス解析に失敗しました"
             ) from exc
+
+
+def _fetch_json_for_stage(
+    stage: str,
+    url: str,
+    payload: dict[str, Any] | None = None,
+    on_retry: ProgressCallback | None = None,
+) -> dict[str, Any]:
+    try:
+        if payload is None:
+            return (
+                fetch_json(url, on_retry=on_retry)
+                if on_retry is not None
+                else fetch_json(url)
+            )
+        return (
+            fetch_json(url, payload, on_retry=on_retry)
+            if on_retry is not None
+            else fetch_json(url, payload)
+        )
+    except YouTubeSentimentError as exc:
+        raise YouTubeSentimentError(f"{stage}: {exc}") from exc
 
 
 def summarize_scan_errors(
@@ -489,6 +570,19 @@ def summarize_scan_errors(
     ]
 
 
+def summarize_scan_errors_by_reason(
+    results: list[dict[str, Any]],
+) -> list[tuple[str, int]]:
+    """Group scan failures by API, processing stage, and reason."""
+    grouped: dict[str, int] = {}
+    for result in results:
+        error = result.get("error")
+        if error:
+            reason = str(error)
+            grouped[reason] = grouped.get(reason, 0) + 1
+    return sorted(grouped.items(), key=lambda item: (-item[1], item[0]))
+
+
 def get_latest_video(
     channel_id: str,
     youtube_api_key: str,
@@ -503,8 +597,9 @@ def get_latest_video(
             "key": youtube_api_key,
         }
     )
-    data = fetch_json(
-        f"https://www.googleapis.com/youtube/v3/playlistItems?{params}"
+    data = _fetch_json_for_stage(
+        "YouTube動画一覧取得",
+        f"https://www.googleapis.com/youtube/v3/playlistItems?{params}",
     )
     items = data.get("items", [])
     if not items:
@@ -524,18 +619,38 @@ def get_recent_videos(
     days: int = 30,
     now: datetime | None = None,
     exclude_video_ids: set[str] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    on_retry: ProgressCallback | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> list[dict[str, str]]:
-    """Get public uploads published within the trailing number of days."""
+    """Get public uploads within an explicit date range or trailing day window."""
     if days < 1:
         raise ValueError("対象期間は1日以上で指定してください")
+    if (start_date is None) != (end_date is None):
+        raise ValueError("開始日と終了日は両方指定してください")
+    if start_date is not None and end_date is not None:
+        if start_date > end_date:
+            raise ValueError("開始日は終了日以前の日付を指定してください")
+        cutoff = datetime.combine(start_date, datetime.min.time(), JST).astimezone(
+            timezone.utc
+        )
+        end_exclusive = datetime.combine(
+            end_date + timedelta(days=1),
+            datetime.min.time(),
+            JST,
+        ).astimezone(timezone.utc)
+    else:
+        current_time = now or datetime.now(timezone.utc)
+        if current_time.tzinfo is None:
+            current_time = current_time.replace(tzinfo=timezone.utc)
+        cutoff = current_time.astimezone(timezone.utc) - timedelta(days=days)
+        end_exclusive = None
 
-    current_time = now or datetime.now(timezone.utc)
-    if current_time.tzinfo is None:
-        current_time = current_time.replace(tzinfo=timezone.utc)
-    cutoff = current_time.astimezone(timezone.utc) - timedelta(days=days)
     excluded_video_ids = exclude_video_ids or set()
     uploads_playlist_id = "UU" + channel_id[2:]
     playlist_videos: list[dict[str, str]] = []
+    saved_videos: list[dict[str, str]] = []
     page_token = None
 
     while True:
@@ -547,9 +662,14 @@ def get_recent_videos(
         }
         if page_token:
             params["pageToken"] = page_token
-        data = fetch_json(
+        playlist_url = (
             "https://www.googleapis.com/youtube/v3/playlistItems?"
             + urllib.parse.urlencode(params)
+        )
+        data = _fetch_json_for_stage(
+            "YouTube動画一覧取得",
+            playlist_url,
+            on_retry=on_retry,
         )
         items = data.get("items", [])
         found_older_video = False
@@ -565,10 +685,29 @@ def get_recent_videos(
             )
             if published_time.tzinfo is None:
                 published_time = published_time.replace(tzinfo=timezone.utc)
-            if published_time.astimezone(timezone.utc) < cutoff:
+            published_time = published_time.astimezone(timezone.utc)
+            if published_time < cutoff:
                 found_older_video = True
                 continue
+            if end_exclusive is not None and published_time >= end_exclusive:
+                continue
+            if on_progress is not None:
+                on_progress(
+                    {
+                        "event": "discover",
+                        "video_id": video_id,
+                        "video_title": snippet.get("title", ""),
+                        "published_date": to_jst_published_date(published_at),
+                    }
+                )
             if video_id in excluded_video_ids:
+                saved_videos.append(
+                    {
+                        "video_id": video_id,
+                        "title": snippet.get("title", ""),
+                        "published_at": published_at,
+                    }
+                )
                 continue
             playlist_videos.append(
                 {
@@ -584,6 +723,20 @@ def get_recent_videos(
         if not page_token:
             break
 
+    if on_progress is not None:
+        for video in saved_videos:
+            on_progress(
+                {
+                    "event": "skip",
+                    "video_id": video["video_id"],
+                    "video_title": video["title"],
+                    "published_date": to_jst_published_date(
+                        video["published_at"]
+                    ),
+                    "reason": "履歴CSVに保存済み",
+                }
+            )
+
     if not playlist_videos:
         return []
 
@@ -598,31 +751,74 @@ def get_recent_videos(
                 "key": youtube_api_key,
             }
         )
-        data = fetch_json(
-            f"https://www.googleapis.com/youtube/v3/videos?{params}"
+        metadata_url = f"https://www.googleapis.com/youtube/v3/videos?{params}"
+        data = _fetch_json_for_stage(
+            "YouTube動画情報取得",
+            metadata_url,
+            on_retry=on_retry,
         )
+        returned_video_ids = set()
         for item in data.get("items", []):
+            item_video_id = item.get("id")
+            if isinstance(item_video_id, str):
+                returned_video_ids.add(item_video_id)
             snippet = item.get("snippet", {})
             published_at = snippet.get("publishedAt")
-            if (
-                item.get("status", {}).get("privacyStatus") != "public"
-                or not isinstance(published_at, str)
-            ):
+            if item.get("status", {}).get("privacyStatus") != "public":
+                if on_progress is not None and isinstance(item_video_id, str):
+                    on_progress(
+                        {
+                            "event": "skip",
+                            "video_id": item_video_id,
+                            "reason": "公開動画ではありません",
+                        }
+                    )
+                continue
+            if not isinstance(published_at, str):
+                if on_progress is not None and isinstance(item_video_id, str):
+                    on_progress(
+                        {
+                            "event": "skip",
+                            "video_id": item_video_id,
+                            "reason": "公開日時を取得できません",
+                        }
+                    )
                 continue
             published_time = datetime.fromisoformat(
                 published_at.replace("Z", "+00:00")
             )
             if published_time.tzinfo is None:
                 published_time = published_time.replace(tzinfo=timezone.utc)
-            if published_time.astimezone(timezone.utc) < cutoff:
+            published_time = published_time.astimezone(timezone.utc)
+            if published_time < cutoff or (
+                end_exclusive is not None and published_time >= end_exclusive
+            ):
+                if on_progress is not None and isinstance(item_video_id, str):
+                    on_progress(
+                        {
+                            "event": "skip",
+                            "video_id": item_video_id,
+                            "reason": "指定期間外",
+                        }
+                    )
                 continue
-            recent_videos.append(
-                {
-                    "video_id": item["id"],
-                    "title": snippet["title"],
-                    "published_at": published_at,
-                }
-            )
+            if isinstance(item_video_id, str):
+                recent_videos.append(
+                    {
+                        "video_id": item_video_id,
+                        "title": snippet["title"],
+                        "published_at": published_at,
+                    }
+                )
+        if on_progress is not None:
+            for video_id in set(video_ids[start : start + 50]) - returned_video_ids:
+                on_progress(
+                    {
+                        "event": "skip",
+                        "video_id": video_id,
+                        "reason": "動画情報を取得できません",
+                    }
+                )
     return sorted(
         recent_videos,
         key=lambda video: video["published_at"],
@@ -633,6 +829,7 @@ def get_recent_videos(
 def get_video_stats(
     video_id: str,
     youtube_api_key: str,
+    on_retry: ProgressCallback | None = None,
 ) -> dict[str, str]:
     v_params = urllib.parse.urlencode(
         {
@@ -641,8 +838,11 @@ def get_video_stats(
             "key": youtube_api_key,
         }
     )
-    video_data = fetch_json(
-        f"https://www.googleapis.com/youtube/v3/videos?{v_params}"
+    video_url = f"https://www.googleapis.com/youtube/v3/videos?{v_params}"
+    video_data = _fetch_json_for_stage(
+        "YouTube統計取得",
+        video_url,
+        on_retry=on_retry,
     )
     return (
         video_data["items"][0]["statistics"]
@@ -655,6 +855,7 @@ def get_video_comments(
     video_id: str,
     youtube_api_key: str,
     max_comments: int = 30,
+    on_retry: ProgressCallback | None = None,
 ) -> list[str]:
     c_params = urllib.parse.urlencode(
         {
@@ -667,8 +868,13 @@ def get_video_comments(
         }
     )
     try:
-        comment_data = fetch_json(
+        comments_url = (
             f"https://www.googleapis.com/youtube/v3/commentThreads?{c_params}"
+        )
+        comment_data = _fetch_json_for_stage(
+            "YouTubeコメント取得",
+            comments_url,
+            on_retry=on_retry,
         )
     except YouTubeSentimentError as exc:
         if "HTTP 403" in str(exc):
@@ -707,6 +913,7 @@ def classify_comments_batch(
     video_title: str,
     comments: list[str],
     gemini_api_key: str,
+    on_retry: ProgressCallback | None = None,
 ) -> dict[str, Any]:
     if not comments:
         return {key: 0 for key in EMOTION_KEYS} | {"comment_details": []}
@@ -790,7 +997,12 @@ def classify_comments_batch(
         },
     }
 
-    response = fetch_json(url, payload)
+    response = _fetch_json_for_stage(
+        "Gemini感情分類",
+        url,
+        payload,
+        on_retry=on_retry,
+    )
     try:
         text = response["candidates"][0]["content"]["parts"][0]["text"]
         result = json.loads(text)
@@ -854,11 +1066,19 @@ def scan_channels(
     days: int = 30,
     force_refresh: bool = False,
     gemini_request_interval: float = GEMINI_REQUEST_INTERVAL_SECONDS,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    on_success: Callable[[dict[str, Any]], None] | None = None,
+    on_progress: ProgressCallback | None = None,
 ) -> list[dict[str, Any]]:
     if not youtube_api_key:
         raise YouTubeSentimentError("YOUTUBE_API_KEYが設定されていません")
     if days < 1:
         raise ValueError("対象期間は1日以上で指定してください")
+    if (start_date is None) != (end_date is None):
+        raise ValueError("開始日と終了日は両方指定してください")
+    if start_date is not None and end_date is not None and start_date > end_date:
+        raise ValueError("開始日は終了日以前の日付を指定してください")
     if gemini_request_interval < 0:
         raise ValueError("Gemini APIの待機時間は0秒以上で指定してください")
 
@@ -866,48 +1086,154 @@ def scan_channels(
     results = []
     scanned_at = datetime.now(JST).isoformat(timespec="seconds")
     last_gemini_request_at = None
+    progress_counts = {
+        "total": 0,
+        "completed": 0,
+        "success": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
+    active_context: dict[str, Any] = {}
+
+    def emit_progress(event: str, **details: Any) -> None:
+        if event == "discover":
+            progress_counts["total"] += int(details.pop("count", 1))
+        elif event in {"success", "skip", "failure"}:
+            progress_counts["completed"] += 1
+            count_key = {
+                "success": "success",
+                "skip": "skipped",
+                "failure": "failed",
+            }[event]
+            progress_counts[count_key] += 1
+        if on_progress is not None:
+            on_progress(
+                {
+                    "event": event,
+                    **active_context,
+                    **progress_counts,
+                    **details,
+                }
+            )
+
+    def relay_progress(event: dict[str, Any]) -> None:
+        event_details = dict(event)
+        event_name = str(event_details.pop("event", "status"))
+        emit_progress(event_name, **event_details)
+
+    def report_retry(retry: dict[str, Any]) -> None:
+        emit_progress(
+            "retry",
+            status="API再試行待ち",
+            **retry,
+        )
+
+    retry_callback = report_retry if on_progress is not None else None
+    progress_callback = relay_progress if on_progress is not None else None
     for channel_key, info in CHANNELS.items():
+        active_context.clear()
+        active_context.update(
+            channel_key=channel_key,
+            channel_name=info["name"],
+        )
+        channel_total_before = progress_counts["total"]
+        channel_completed_before = progress_counts["completed"]
+        emit_progress("status", status="チャンネルの動画一覧を取得中")
         try:
             existing_video_ids = {
                 video_id
                 for saved_channel_key, video_id in existing_keys
                 if saved_channel_key == channel_key
             }
+            recent_options: dict[str, Any] = {
+                "days": days,
+                "exclude_video_ids": existing_video_ids,
+            }
+            if start_date is not None and end_date is not None:
+                recent_options["start_date"] = start_date
+                recent_options["end_date"] = end_date
+            if retry_callback is not None:
+                recent_options["on_retry"] = retry_callback
+                recent_options["on_progress"] = progress_callback
             videos = get_recent_videos(
                 info["channel_id"],
                 youtube_api_key,
-                days=days,
-                exclude_video_ids=existing_video_ids,
+                **recent_options,
             )
             if not videos:
                 if existing_video_ids:
                     continue
+                empty_period = (
+                    f"指定期間（{start_date}〜{end_date}）"
+                    if start_date is not None and end_date is not None
+                    else f"直近{days}日以内"
+                )
+                error = f"{empty_period}の公開動画がありません"
+                emit_progress("discover", count=1)
                 results.append(
                     {
                         **info,
-                        "error": f"直近{days}日以内の公開動画がありません",
+                        "error": error,
                     }
                 )
+                emit_progress("failure", status=error)
                 continue
+
+            if progress_callback is None:
+                progress_counts["total"] += len(videos)
 
             eligible_videos = filter_channel_videos(
                 channel_key,
                 videos,
                 choose_daily_top=False,
             )
+            eligible_video_ids = {
+                video["video_id"] for video in eligible_videos
+            }
+            for video in videos:
+                if video["video_id"] not in eligible_video_ids:
+                    emit_progress(
+                        "skip",
+                        video_id=video["video_id"],
+                        video_title=video.get("title", ""),
+                        published_date=to_jst_published_date(
+                            video["published_at"]
+                        ),
+                        reason="チャンネルの対象条件外",
+                    )
             print(
                 f"sentiment filter {channel_key}: "
                 f"{len(videos)} -> {len(eligible_videos)} eligible"
             )
             scored_videos = []
             for video in eligible_videos:
+                active_context.update(
+                    video_id=video["video_id"],
+                    video_title=video.get("title", ""),
+                    published_date=to_jst_published_date(
+                        video["published_at"]
+                    ),
+                )
+                emit_progress("status", status="動画統計を取得中")
                 video_key = (channel_key, video["video_id"])
                 if not force_refresh and video_key in existing_keys:
+                    emit_progress(
+                        "skip",
+                        reason="履歴CSVに保存済み",
+                    )
                     continue
                 try:
-                    stats = get_video_stats(
-                        video["video_id"],
-                        youtube_api_key,
+                    stats = (
+                        get_video_stats(
+                            video["video_id"],
+                            youtube_api_key,
+                            on_retry=retry_callback,
+                        )
+                        if retry_callback is not None
+                        else get_video_stats(
+                            video["video_id"],
+                            youtube_api_key,
+                        )
                     )
                     scored_videos.append(
                         {
@@ -927,6 +1253,10 @@ def scan_channels(
                             "error": str(exc),
                         }
                     )
+                    emit_progress(
+                        "failure",
+                        status=f"動画統計の取得に失敗: {exc}",
+                    )
 
             selected_videos = filter_channel_videos(
                 channel_key,
@@ -944,59 +1274,111 @@ def scan_channels(
                     f"{selected_summary or 'no videos selected'}"
                 )
 
+            selected_video_ids = {
+                video["video_id"] for video in selected_videos
+            }
+            for video in scored_videos:
+                if video["video_id"] not in selected_video_ids:
+                    active_context.update(
+                        channel_key=channel_key,
+                        channel_name=info["name"],
+                        video_id=video["video_id"],
+                        video_title=video.get("title", ""),
+                        published_date=video["published_date"],
+                    )
+                    emit_progress(
+                        "skip",
+                        reason="同日内の再生数トップではありません",
+                    )
+
             for video in selected_videos:
+                active_context.update(
+                    channel_key=channel_key,
+                    channel_name=info["name"],
+                    video_id=video["video_id"],
+                    video_title=video.get("title", ""),
+                    published_date=video["published_date"],
+                )
                 try:
                     stats = video["stats"]
-                    comments = get_video_comments(
-                        video["video_id"],
-                        youtube_api_key,
-                        max_comments=max_comments,
+                    emit_progress("status", status="コメントを取得中")
+                    comments = (
+                        get_video_comments(
+                            video["video_id"],
+                            youtube_api_key,
+                            max_comments=max_comments,
+                            on_retry=retry_callback,
+                        )
+                        if retry_callback is not None
+                        else get_video_comments(
+                            video["video_id"],
+                            youtube_api_key,
+                            max_comments=max_comments,
+                        )
                     )
                     if comments:
                         if last_gemini_request_at is not None:
                             elapsed = time.monotonic() - last_gemini_request_at
                             wait_seconds = gemini_request_interval - elapsed
                             if wait_seconds > 0:
+                                emit_progress(
+                                    "status",
+                                    status="Gemini APIの間隔を待機中",
+                                    delay_seconds=wait_seconds,
+                                )
                                 time.sleep(wait_seconds)
                         last_gemini_request_at = time.monotonic()
-                    emotions = classify_comments_batch(
-                        info["name"],
-                        video["title"],
-                        comments,
-                        gemini_api_key,
+                    emit_progress("status", status="Geminiで感情を分類中")
+                    emotions = (
+                        classify_comments_batch(
+                            info["name"],
+                            video["title"],
+                            comments,
+                            gemini_api_key,
+                            on_retry=retry_callback,
+                        )
+                        if retry_callback is not None
+                        else classify_comments_batch(
+                            info["name"],
+                            video["title"],
+                            comments,
+                            gemini_api_key,
+                        )
                     )
                     metrics = calculate_sentiment_metrics(emotions)
                     view_count = int(stats.get("viewCount") or 0)
                     comment_total_youtube = int(stats.get("commentCount") or 0)
-                    results.append(
-                        {
-                            **info,
-                            **video,
-                            "published_date": to_jst_published_date(
-                                video["published_at"]
-                            ),
-                            "scanned_at": scanned_at,
-                            "channel_key": channel_key,
-                            "channel_name": info["name"],
-                            "video_title": video["title"],
-                            "view_count": view_count,
-                            "comment_total_youtube": comment_total_youtube,
-                            "sample_count": int(metrics["total"]),
-                            **{key: int(emotions[key]) for key in EMOTION_KEYS},
-                            "net_sentiment": float(metrics["net_sentiment"]),
-                            "friction_index": float(metrics["friction_index"]),
-                            "emotional_density": float(
-                                metrics["emotional_density"]
-                            ),
-                            "stats": stats,
-                            "comment_count": len(comments),
-                            "emotions": emotions,
-                            "metrics": metrics,
-                            "comment_details": emotions.get(
-                                "comment_details", []
-                            ),
-                        }
-                    )
+                    record = {
+                        **info,
+                        **video,
+                        "published_date": to_jst_published_date(
+                            video["published_at"]
+                        ),
+                        "scanned_at": scanned_at,
+                        "channel_key": channel_key,
+                        "channel_name": info["name"],
+                        "video_title": video["title"],
+                        "view_count": view_count,
+                        "comment_total_youtube": comment_total_youtube,
+                        "sample_count": int(metrics["total"]),
+                        **{key: int(emotions[key]) for key in EMOTION_KEYS},
+                        "net_sentiment": float(metrics["net_sentiment"]),
+                        "friction_index": float(metrics["friction_index"]),
+                        "emotional_density": float(
+                            metrics["emotional_density"]
+                        ),
+                        "stats": stats,
+                        "comment_count": len(comments),
+                        "emotions": emotions,
+                        "metrics": metrics,
+                        "comment_details": emotions.get(
+                            "comment_details", []
+                        ),
+                    }
+                    results.append(record)
+                    if on_success is not None:
+                        on_success(record)
+                    emit_progress("success", status="分析完了")
                 except YouTubeSentimentError as exc:
                     results.append(
                         {
@@ -1005,11 +1387,27 @@ def scan_channels(
                             "error": str(exc),
                         }
                     )
+                    emit_progress("failure", status=f"取得・分析に失敗: {exc}")
         except YouTubeSentimentError as exc:
+            channel_total = progress_counts["total"] - channel_total_before
+            channel_completed = (
+                progress_counts["completed"] - channel_completed_before
+            )
+            pending_count = max(0, channel_total - channel_completed)
+            for _ in range(pending_count):
+                emit_progress(
+                    "failure",
+                    status=f"チャンネル処理に失敗: {exc}",
+                )
             results.append(
                 {
                     **info,
                     "error": str(exc),
                 }
             )
+            if not pending_count:
+                emit_progress("discover", count=1)
+                emit_progress("failure", status=f"チャンネル処理に失敗: {exc}")
+    active_context.clear()
+    emit_progress("complete", status="全チャンネルのスキャンが完了")
     return results
