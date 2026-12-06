@@ -91,6 +91,7 @@ if app_mode == APP_MODE_YOUTUBE:
         YouTubeSentimentError,
         save_sentiment_history,
         scan_channels,
+        summarize_scan_errors,
     )
 
     st.title("YouTubeセンチメントスキャン")
@@ -163,11 +164,18 @@ if app_mode == APP_MODE_YOUTUBE:
         status_columns[1].metric("更新", history_status["updated"])
         status_columns[2].metric("CSV合計", history_status["total"])
 
-        failed_results = [result for result in results if "error" in result]
-        if failed_results:
-            st.warning(f"取得・分析できなかったチャンネル: {len(failed_results)}")
-            for result in failed_results:
-                st.caption(f"{result['name']}: {result['error']}")
+        failure_groups = summarize_scan_errors(results)
+        if failure_groups:
+            failure_count = sum(count for _, _, count in failure_groups)
+            st.warning(
+                f"取得・分析に失敗した動画・チャンネル: {failure_count}件 "
+                f"（{len({channel for channel, _, _ in failure_groups})}チャンネル）"
+            )
+            for channel, error, count in failure_groups[:5]:
+                suffix = f"（{count}件）" if count > 1 else ""
+                st.caption(f"{channel}: {error}{suffix}")
+            if len(failure_groups) > 5:
+                st.caption(f"ほか{len(failure_groups) - 5}種類の失敗")
 
         if history_records:
             st.subheader(f"今回保存した動画レコード（{len(history_records)}件）")

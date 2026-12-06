@@ -18,6 +18,7 @@ from youtube_sentiment import (
     filter_channel_videos,
     save_sentiment_history,
     scan_channels,
+    summarize_scan_errors,
     to_jst_published_date,
 )
 
@@ -702,6 +703,19 @@ def test_save_sentiment_history_upserts_and_sorts_records(tmp_path):
     assert rows[1]["net_sentiment"] == "50.0"
 
 
+def test_summarize_scan_errors_groups_repeated_channel_reasons():
+    assert summarize_scan_errors(
+        [
+            {"name": "テストチャンネル", "error": "HTTP 429"},
+            {"name": "テストチャンネル", "error": "HTTP 429"},
+            {"name": "別チャンネル", "error": "接続失敗"},
+        ]
+    ) == [
+        ("テストチャンネル", "HTTP 429", 2),
+        ("別チャンネル", "接続失敗", 1),
+    ]
+
+
 def test_fetch_json_logs_youtube_error_details_without_api_key(monkeypatch, capsys):
     api_key = "private-api-key"
     response_body = (
@@ -720,6 +734,7 @@ def test_fetch_json_logs_youtube_error_details_without_api_key(monkeypatch, caps
         )
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     with pytest.raises(YouTubeSentimentError):
         fetch_json(
@@ -750,6 +765,7 @@ def test_fetch_json_logs_first_500_characters_for_non_json_youtube_error(
         )
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     def fake_sleep(seconds):
         assert seconds > 0
@@ -795,6 +811,7 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     result = fetch_json("https://generativelanguage.googleapis.com/test")
 
@@ -828,12 +845,52 @@ def test_fetch_json_retries_connection_errors(monkeypatch):
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     result = fetch_json("https://generativelanguage.googleapis.com/test")
 
     assert result == {"ok": True}
     assert len(calls) == 2
     assert delays == [1.0]
+
+
+def test_fetch_json_spaces_separate_api_requests(monkeypatch):
+    clock = [0.0]
+    delays = []
+
+    class FakeResponse:
+        status = 200
+
+        def read(self):
+            return b'{"ok": true}'
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+    def fake_sleep(seconds):
+        delays.append(seconds)
+        clock[0] += seconds
+
+    def fake_urlopen(request, timeout):
+        clock[0] += 0.1
+        return FakeResponse()
+
+    monkeypatch.setattr("youtube_sentiment.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("youtube_sentiment.time.sleep", fake_sleep)
+    monkeypatch.setattr(
+        "youtube_sentiment.API_REQUEST_INTERVAL_SECONDS",
+        0.5,
+    )
+    monkeypatch.setattr("youtube_sentiment._last_api_request_at", None)
+    monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+
+    fetch_json("https://generativelanguage.googleapis.com/first")
+    fetch_json("https://generativelanguage.googleapis.com/second")
+
+    assert delays == pytest.approx([0.4])
 
 
 def test_get_latest_video(monkeypatch):

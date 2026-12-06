@@ -6,6 +6,7 @@ import csv
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,7 +65,10 @@ HISTORY_FIELDS = (
 API_MAX_RETRIES = 3
 API_RETRY_BASE_SECONDS = 1.0
 API_RETRY_MAX_SECONDS = 8.0
+API_REQUEST_INTERVAL_SECONDS = 0.25
 GEMINI_REQUEST_INTERVAL_SECONDS = 2.0
+_api_request_lock = threading.Lock()
+_last_api_request_at: float | None = None
 
 
 class YouTubeSentimentError(RuntimeError):
@@ -376,6 +380,19 @@ def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
     )
 
 
+def _wait_for_api_request() -> None:
+    global _last_api_request_at
+    with _api_request_lock:
+        now = time.monotonic()
+        if _last_api_request_at is not None:
+            wait_seconds = API_REQUEST_INTERVAL_SECONDS - (
+                now - _last_api_request_at
+            )
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+        _last_api_request_at = time.monotonic()
+
+
 def fetch_json(
     url: str,
     payload: dict[str, Any] | None = None,
@@ -394,6 +411,7 @@ def fetch_json(
 
     for attempt in range(API_MAX_RETRIES + 1):
         try:
+            _wait_for_api_request()
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 response_body = response.read()
                 status = response.status
@@ -446,6 +464,29 @@ def fetch_json(
             raise YouTubeSentimentError(
                 "APIへの接続またはレスポンス解析に失敗しました"
             ) from exc
+
+
+def summarize_scan_errors(
+    results: list[dict[str, Any]],
+) -> list[tuple[str, str, int]]:
+    """Group scan failures by channel and reason while retaining their counts."""
+    grouped: dict[tuple[str, str], int] = {}
+    for result in results:
+        error = result.get("error")
+        if not error:
+            continue
+        channel = str(
+            result.get("channel_name")
+            or result.get("name")
+            or result.get("channel_key")
+            or "不明なチャンネル"
+        )
+        key = (channel, str(error))
+        grouped[key] = grouped.get(key, 0) + 1
+    return [
+        (channel, error, count)
+        for (channel, error), count in grouped.items()
+    ]
 
 
 def get_latest_video(
