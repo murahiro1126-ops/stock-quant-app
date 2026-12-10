@@ -98,6 +98,34 @@ def test_market_frame_uses_trading_session_rolling_means_and_short_ma_periods():
     assert frame["Bottom Reversal"].dtype == bool
 
 
+@pytest.mark.parametrize("date_format", ["seconds", "timezone"])
+def test_market_merge_normalizes_datetime_unit_and_timezone(date_format):
+    dates = pd.bdate_range("2026-02-02", periods=3)
+    if date_format == "seconds":
+        price_index = dates.astype("datetime64[s]")
+    else:
+        price_index = dates.tz_localize("Asia/Tokyo")
+    records = [
+        _record(
+            date.date().isoformat(),
+            sample_count=10,
+            Euphoria=5,
+            Fear=5,
+        )
+        for date in dates
+    ]
+    prices = pd.DataFrame(
+        {"Close": [100.0, 101.0, 102.0]},
+        index=price_index,
+    )
+
+    frame = build_sentiment_market_frame(records, prices)
+
+    assert str(frame.index.dtype) == "datetime64[ns]"
+    assert frame.index.equals(pd.DatetimeIndex(dates).astype("datetime64[ns]"))
+    assert len(frame) == len(dates)
+
+
 def test_signal_flags_use_full_period_percentiles_and_direction():
     peak_values = pd.Series([50] * 86 + [100] * 10 + [99], dtype=float)
     peak = add_sentiment_signal_flags(

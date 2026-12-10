@@ -72,6 +72,15 @@ SENTIMENT_GAUGES = {
 }
 
 
+def _normalize_datetime_index(values: object, field_name: str) -> pd.DatetimeIndex:
+    dates = pd.DatetimeIndex(pd.to_datetime(values, errors="coerce"))
+    if dates.isna().any():
+        raise ValueError(f"{field_name}に有効な日付がありません。")
+    if dates.tz is not None:
+        dates = dates.tz_localize(None)
+    return dates.normalize().astype("datetime64[ns]")
+
+
 def _emotion_keys() -> tuple[str, ...]:
     from youtube_sentiment import EMOTION_KEYS
 
@@ -96,10 +105,11 @@ def aggregate_daily_sentiment(
             + ", ".join(sorted(missing))
         )
 
-    dates = pd.to_datetime(frame["published_date"], errors="coerce")
-    if dates.isna().any():
-        raise ValueError("センチメント履歴に有効な公開日がありません。")
-    frame["date"] = dates.dt.normalize()
+    dates = _normalize_datetime_index(
+        frame["published_date"],
+        "センチメント履歴の公開日",
+    )
+    frame["date"] = pd.Series(dates, index=frame.index, dtype="datetime64[ns]")
     numeric_columns = ["sample_count", *emotion_keys]
     for column in numeric_columns:
         frame[column] = (
@@ -179,12 +189,7 @@ def _extract_price_field(
     else:
         raise TypeError("日経平均データは pandas.DataFrame または Series が必要です。")
 
-    close.index = pd.DatetimeIndex(pd.to_datetime(close.index, errors="coerce"))
-    if close.index.isna().any():
-        raise ValueError("日経平均データに有効な日付がありません。")
-    if close.index.tz is not None:
-        close.index = close.index.tz_localize(None)
-    close.index = close.index.normalize()
+    close.index = _normalize_datetime_index(close.index, "日経平均データ")
     close = pd.to_numeric(close, errors="coerce").dropna().sort_index()
     close = close[~close.index.duplicated(keep="last")]
     return close.rename(field)
@@ -241,6 +246,14 @@ def build_sentiment_market_frame(
 
     market_frame = market.rename_axis("date").reset_index()
     daily_frame = daily.rename_axis("date").reset_index()
+    market_frame["date"] = _normalize_datetime_index(
+        market_frame["date"],
+        "日経平均データ",
+    )
+    daily_frame["date"] = _normalize_datetime_index(
+        daily_frame["date"],
+        "センチメント履歴",
+    )
     frame = pd.merge_asof(
         market_frame.sort_values("date"),
         daily_frame.sort_values("date"),
