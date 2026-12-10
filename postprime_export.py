@@ -12,6 +12,12 @@ from plotly.subplots import make_subplots
 
 from chart_format import CHART_FONT_FAMILY
 from sector_flow import build_matrix_dataframe
+from sentiment_card import (
+    SENTIMENT_GAUGES,
+    clip_sentiment_gauge_value,
+    sentiment_gauge_state,
+    sentiment_percentile_rank,
+)
 
 PNG_EXPORT_SCALE = 2
 POSTPRIME_CARD_WIDTH = 1600
@@ -1627,6 +1633,643 @@ def render_postprime_stock_card_png(
             sell_confidence=sell_confidence,
             rank=rank,
         )
+    )
+    return figure.to_image(
+        format="png",
+        width=POSTPRIME_STOCK_CARD_WIDTH,
+        height=POSTPRIME_STOCK_CARD_HEIGHT,
+        scale=1,
+    )
+
+
+def _sentiment_card_gauge_visuals(
+    name: str,
+    value: float,
+    domain: tuple[list[float], list[float]],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """Draw a zoned half-gauge using the stock-card arc proportions."""
+    spec = SENTIMENT_GAUGES[name]
+    minimum = float(spec["minimum"])
+    maximum = float(spec["maximum"])
+    clipped_value = clip_sentiment_gauge_value(name, value)
+    x_domain, y_domain = domain
+    center_x = sum(x_domain) / 2
+    baseline_y = y_domain[0] + 0.105
+    radius_x = 0.053
+    radius_y = 0.1
+    zones = spec["zones"]
+
+    def angle_for(raw_value: float) -> float:
+        if minimum < 0:
+            return np.pi / 2 - raw_value / maximum * np.pi / 2
+        return np.pi * (1 - raw_value / maximum)
+
+    shapes: list[dict[str, object]] = []
+    annotations: list[dict[str, object]] = []
+
+    def add_arc(start_value: float, end_value: float, color: str, width: int) -> None:
+        start_angle, end_angle = sorted(
+            (angle_for(start_value), angle_for(end_value))
+        )
+        angles = np.linspace(start_angle, end_angle, 25)
+        points = [
+            (
+                center_x + radius_x * float(np.cos(angle)),
+                baseline_y + radius_y * float(np.sin(angle)),
+            )
+            for angle in angles
+        ]
+        path = "M " + " L ".join(f"{x:.6f},{y:.6f}" for x, y in points)
+        shapes.append(
+            {
+                "type": "path",
+                "xref": "paper",
+                "yref": "paper",
+                "path": path,
+                "line": {"color": color, "width": width},
+                "layer": "above",
+            }
+        )
+
+    for low, high, _, track_color in zones:
+        add_arc(float(low), float(high), str(track_color), 28)
+
+    progress_low = min(0.0, clipped_value)
+    progress_high = max(0.0, clipped_value)
+    for low, high, active_color, _ in zones:
+        segment_low = max(float(low), progress_low)
+        segment_high = min(float(high), progress_high)
+        if segment_high > segment_low:
+            add_arc(segment_low, segment_high, str(active_color), 9)
+
+    for tick in spec["ticks"]:
+        tick_value = float(tick)
+        angle = angle_for(tick_value)
+        cos_angle = float(np.cos(angle))
+        sin_angle = float(np.sin(angle))
+        shapes.append(
+            {
+                "type": "line",
+                "xref": "paper",
+                "yref": "paper",
+                "x0": center_x + (radius_x + 0.006) * cos_angle,
+                "y0": baseline_y + (radius_y + 0.006) * sin_angle,
+                "x1": center_x + (radius_x + 0.012) * cos_angle,
+                "y1": baseline_y + (radius_y + 0.012) * sin_angle,
+                "line": {"color": "#64748B", "width": 1.5},
+                "layer": "above",
+            }
+        )
+        tick_label = f"{tick_value:g}"
+        if name == "Fear Share (10d)":
+            tick_label += "%"
+        label_radius = radius_x + (
+            0.013 if abs(cos_angle) > 0.85 else 0.025
+        )
+        label_x = center_x + label_radius * cos_angle
+        label_y = baseline_y + (
+            radius_y + (0.013 if abs(cos_angle) > 0.85 else 0.025)
+        ) * sin_angle
+        annotations.append(
+            {
+                "text": tick_label,
+                "xref": "paper",
+                "yref": "paper",
+                "x": label_x,
+                "y": label_y,
+                "showarrow": False,
+                "xanchor": (
+                    "right"
+                    if abs(cos_angle) > 0.85 and cos_angle < 0
+                    else "left"
+                    if abs(cos_angle) > 0.85
+                    else "center"
+                ),
+                "yanchor": (
+                    "middle" if abs(cos_angle) > 0.85 else "bottom"
+                ),
+                "font": {
+                    "family": CHART_FONT_FAMILY,
+                    "size": 13,
+                    "color": "#475467",
+                    "weight": 600,
+                },
+            }
+        )
+
+    decimals = int(spec["decimals"])
+    display_value = (
+        f"{clipped_value:.{decimals}f}{spec['suffix']}"
+    )
+    annotations.extend(
+        [
+            {
+                "text": name,
+                "xref": "paper",
+                "yref": "paper",
+                "x": center_x,
+                "y": y_domain[1] + 0.035,
+                "showarrow": False,
+                "xanchor": "center",
+                "yanchor": "top",
+                "font": {
+                    "family": CHART_FONT_FAMILY,
+                    "size": 23,
+                    "color": "#17243A",
+                    "weight": 700,
+                },
+            },
+            {
+                "text": display_value,
+                "xref": "paper",
+                "yref": "paper",
+                "x": center_x,
+                "y": baseline_y,
+                "showarrow": False,
+                "xanchor": "center",
+                "yanchor": "middle",
+                "font": {
+                    "family": CHART_FONT_FAMILY,
+                    "size": 34,
+                    "color": "#17243A",
+                    "weight": 700,
+                },
+            },
+            {
+                "text": sentiment_gauge_state(name, clipped_value),
+                "xref": "paper",
+                "yref": "paper",
+                "x": center_x,
+                "y": y_domain[0] + 0.005,
+                "showarrow": False,
+                "xanchor": "center",
+                "font": {
+                    "family": CHART_FONT_FAMILY,
+                    "size": 15,
+                    "color": "#1E293B",
+                    "weight": 700,
+                },
+            },
+        ]
+    )
+    return shapes, annotations
+
+
+def build_postprime_sentiment_card_figure(frame: pd.DataFrame) -> go.Figure:
+    """Build the 16:9 Nikkei 225 and YouTube sentiment market-mood card."""
+    required_columns = {
+        "Close",
+        "High",
+        "Low",
+        "SMA_25",
+        "SMA_75",
+        "SMA_200",
+        "Net Sentiment (10d)",
+        "Fear % (10d)",
+        "Euphoria % (10d)",
+        "Mockery + Anger % (10d)",
+        "Friction Index (10d)",
+        "Emotional Density (10d)",
+        "Peak Warning",
+        "Bottom Reversal",
+    }
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        raise ValueError("センチメントカードを描画するデータがありません。")
+    missing_columns = required_columns.difference(frame.columns)
+    if missing_columns:
+        raise ValueError(
+            "センチメントカード用の列が不足しています: "
+            + ", ".join(sorted(missing_columns))
+        )
+
+    chart_data = frame.sort_index()
+    dates = pd.to_datetime(chart_data.index)
+    latest = chart_data.iloc[-1]
+    low_close = float(pd.to_numeric(chart_data["Low"], errors="coerce").min())
+    high_close = float(pd.to_numeric(chart_data["High"], errors="coerce").max())
+    latest_close = float(latest["Close"])
+    range_position = (
+        (latest_close - low_close) / (high_close - low_close) * 100
+        if high_close > low_close
+        else 0.0
+    )
+    range_position = float(np.clip(range_position, 0, 100))
+    net_values = pd.to_numeric(
+        chart_data["Net Sentiment (10d)"], errors="coerce"
+    )
+    net_value = float(net_values.iloc[-1])
+    percentile = sentiment_percentile_rank(net_values)
+    if percentile <= 15:
+        rank_state = "EXTREME PESSIMISM (Contrarian)"
+    elif percentile >= 85:
+        rank_state = "OVER-OPTIMISM (Caution)"
+    else:
+        rank_state = "NEUTRAL / BEARISH"
+    peak_warning = bool(latest["Peak Warning"])
+    bottom_reversal = bool(latest["Bottom Reversal"])
+    signal_status = (
+        "PEAK WARN: ON"
+        if peak_warning
+        else "BOTTOM REV: ON"
+        if bottom_reversal
+        else "WATCH / REBOUND"
+    )
+    date_label = dates[-1].strftime("%Y-%m-%d")
+
+    figure = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        row_heights=[0.43, 0.3, 0.27],
+    )
+    for column, label, color, width in (
+        ("Close", "Close", "#17243A", 2.5),
+        ("SMA_25", "25d MA", "#E67E22", 1.7),
+        ("SMA_75", "75d MA", "#00A3E0", 1.7),
+        ("SMA_200", "200d MA", "#8E44AD", 1.7),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=dates,
+                y=chart_data[column],
+                mode="lines",
+                name=label,
+                line={"color": color, "width": width},
+                connectgaps=False,
+            ),
+            row=1,
+            col=1,
+        )
+    for column, label, color in (
+        ("Peak Warning", "Peak Warn", "#EF4444"),
+        ("Bottom Reversal", "Bottom Rev", "#10B981"),
+    ):
+        signal_rows = chart_data[chart_data[column].astype(bool)]
+        figure.add_trace(
+            go.Scatter(
+                x=pd.to_datetime(signal_rows.index),
+                y=signal_rows["Close"],
+                mode="markers",
+                name=label,
+                marker={"color": color, "size": 9},
+            ),
+            row=1,
+            col=1,
+        )
+    for column, label, color, dash in (
+        ("Fear % (10d)", "Fear % (10d)", "#EF4444", "solid"),
+        ("Euphoria % (10d)", "Euphoria % (10d)", "#F59E0B", "solid"),
+        (
+            "Mockery + Anger % (10d)",
+            "Mock+Anger % (10d)",
+            "#8B5CF6",
+            "dash",
+        ),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=dates,
+                y=chart_data[column],
+                mode="lines",
+                name=label,
+                line={"color": color, "width": 1.8, "dash": dash},
+                connectgaps=False,
+                showlegend=False,
+            ),
+            row=2,
+            col=1,
+        )
+    for column, label, color, dash in (
+        ("Net Sentiment (10d)", "Net Sent (10d)", "#10B981", "solid"),
+        ("Friction Index (10d)", "Friction (10d)", "#F97316", "dashdot"),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=dates,
+                y=chart_data[column],
+                mode="lines",
+                name=label,
+                line={"color": color, "width": 1.8, "dash": dash},
+                connectgaps=False,
+                showlegend=False,
+            ),
+            row=3,
+            col=1,
+        )
+
+    figure.add_hline(
+        y=0,
+        line={"color": "#98A2B3", "width": 1},
+        row=3,
+        col=1,
+    )
+    signal_shapes: list[dict[str, object]] = []
+    for column, color in (
+        ("Peak Warning", "rgba(239,68,68,0.20)"),
+        ("Bottom Reversal", "rgba(16,185,129,0.20)"),
+    ):
+        for signal_date in chart_data.index[chart_data[column].astype(bool)]:
+            for axis_number in (1, 2, 3):
+                signal_shapes.append(
+                    {
+                        "type": "line",
+                        "xref": "x",
+                        "yref": "y domain" if axis_number == 1 else f"y{axis_number} domain",
+                        "x0": signal_date,
+                        "x1": signal_date,
+                        "y0": 0,
+                        "y1": 1,
+                        "line": {"color": color, "width": 1},
+                        "layer": "below",
+                    }
+                )
+
+    figure.update_xaxes(
+        domain=[0.06, 0.61],
+        showgrid=True,
+        gridcolor="#E1E6ED",
+        showticklabels=False,
+        row=1,
+        col=1,
+    )
+    figure.update_xaxes(
+        domain=[0.06, 0.61],
+        showgrid=True,
+        gridcolor="#E1E6ED",
+        showticklabels=False,
+        row=2,
+        col=1,
+    )
+    figure.update_xaxes(
+        domain=[0.06, 0.61],
+        showgrid=True,
+        gridcolor="#E1E6ED",
+        tickformat="%y/%m",
+        tickfont={"size": 13, "color": "#344054"},
+        row=3,
+        col=1,
+    )
+    for row, title in (
+        (1, "Nikkei 225"),
+        (2, "Share (%)"),
+        (3, "Sent / Fric"),
+    ):
+        figure.update_yaxes(
+            title_text=title,
+            title_font={"size": 14, "color": "#344054"},
+            tickfont={"size": 12, "color": "#344054"},
+            showgrid=True,
+            gridcolor="#E1E6ED",
+            zeroline=False,
+            row=row,
+            col=1,
+        )
+    figure.update_yaxes(domain=[0.49, 0.75], row=1, col=1)
+    figure.update_yaxes(domain=[0.275, 0.445], row=2, col=1)
+    figure.update_yaxes(domain=[0.085, 0.225], row=3, col=1)
+
+    range_track_left, range_track_right = 0.055, 0.345
+    rank_track_left, rank_track_right = 0.405, 0.665
+    range_x = range_track_left + (
+        range_track_right - range_track_left
+    ) * float(np.clip(range_position, 0, 100)) / 100
+    rank_x = rank_track_left + (
+        rank_track_right - rank_track_left
+    ) * float(np.clip(percentile, 0, 100)) / 100
+    range_label = f"{range_position:.1f}%"
+    range_span = (
+        f"({low_close / 1000:.1f}k-{high_close / 1000:.1f}k)"
+    )
+
+    summary_shapes = [
+        {
+            "type": "rect",
+            "xref": "paper",
+            "yref": "paper",
+            "x0": 0.04,
+            "x1": 0.96,
+            "y0": 0.825,
+            "y1": 0.955,
+            "line": {"color": "#D8E0EA", "width": 1},
+            "fillcolor": "#F7F9FC",
+            "layer": "below",
+        },
+        *[
+            {
+                "type": "line",
+                "xref": "paper",
+                "yref": "paper",
+                "x0": track_left,
+                "x1": track_right,
+                "y0": 0.875,
+                "y1": 0.875,
+                "line": {"color": "#D8E0EA", "width": 8},
+            }
+            for track_left, track_right in (
+                (range_track_left, range_track_right),
+                (rank_track_left, rank_track_right),
+            )
+        ],
+        {
+            "type": "line",
+            "xref": "paper",
+            "yref": "paper",
+            "x0": range_track_left,
+            "x1": range_x,
+            "y0": 0.875,
+            "y1": 0.875,
+            "line": {"color": "#1E293B", "width": 8},
+        },
+        {
+            "type": "line",
+            "xref": "paper",
+            "yref": "paper",
+            "x0": rank_track_left,
+            "x1": rank_x,
+            "y0": 0.875,
+            "y1": 0.875,
+            "line": {"color": "#1E293B", "width": 8},
+        },
+        *[
+            {
+                "type": "line",
+                "xref": "paper",
+                "yref": "paper",
+                "x0": divider,
+                "x1": divider,
+                "y0": 0.855,
+                "y1": 0.94,
+                "line": {"color": "#D8E0EA", "width": 1},
+            }
+            for divider in (0.38, 0.70)
+        ],
+    ]
+
+    def summary_annotation(
+        text: str,
+        x: float,
+        y: float,
+        *,
+        size: int,
+        color: str = "#17243A",
+        anchor: str = "left",
+        weight: int = 600,
+    ) -> dict[str, object]:
+        return {
+            "text": text,
+            "xref": "paper",
+            "yref": "paper",
+            "x": x,
+            "y": y,
+            "xanchor": anchor,
+            "showarrow": False,
+            "font": {
+                "family": CHART_FONT_FAMILY,
+                "size": size,
+                "color": color,
+                "weight": weight,
+            },
+        }
+
+    summary_annotations = [
+        summary_annotation(
+            f"RANGE POSITION {range_span}",
+            0.055,
+            0.93,
+            size=17,
+            color="#475467",
+        ),
+        summary_annotation(
+            range_label,
+            0.345,
+            0.93,
+            size=25,
+            anchor="right",
+        ),
+        summary_annotation(
+            "NET SENTIMENT RANK (10d)",
+            0.405,
+            0.93,
+            size=17,
+            color="#475467",
+        ),
+        summary_annotation(
+            f"{percentile:.0f}%ile",
+            0.665,
+            0.93,
+            size=25,
+            anchor="right",
+        ),
+        summary_annotation(
+            rank_state,
+            (rank_track_left + rank_track_right) / 2,
+            0.842,
+            size=12,
+            color="#475467",
+            anchor="center",
+        ),
+        summary_annotation(
+            "SIGNAL STATUS",
+            0.725,
+            0.93,
+            size=17,
+            color="#475467",
+        ),
+        summary_annotation(
+            signal_status,
+            0.94,
+            0.93,
+            size=18,
+            color=(
+                "#DC2626"
+                if peak_warning
+                else "#059669"
+                if bottom_reversal
+                else "#17243A"
+            ),
+            anchor="right",
+        ),
+        summary_annotation(
+            f"Close: {latest_close:,.2f}  |  Net(10d): {net_value:+.2f}",
+            0.725,
+            0.858,
+            size=14,
+            color="#475467",
+        ),
+    ]
+    figure.update_layout(
+        width=POSTPRIME_STOCK_CARD_WIDTH,
+        height=POSTPRIME_STOCK_CARD_HEIGHT,
+        autosize=False,
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FBFCFE",
+        font={"family": CHART_FONT_FAMILY, "color": "#17243A"},
+        title={
+            "text": (
+                "NIKKEI 225 x YOUTUBE SENTIMENT | "
+                f"MARKET MOOD ANALYSIS ({date_label})"
+            ),
+            "x": 0.5,
+            "xanchor": "center",
+            "y": 0.985,
+            "yanchor": "top",
+            "font": {
+                "family": CHART_FONT_FAMILY,
+                "size": 27,
+                "color": "#17243A",
+            },
+        },
+        margin={"l": 48, "r": 28, "t": 24, "b": 30},
+        showlegend=True,
+        legend={
+            "orientation": "h",
+            "x": 0.07,
+            "y": 0.795,
+            "font": {
+                "size": 15,
+                "weight": 700,
+                "family": CHART_FONT_FAMILY,
+            },
+        },
+        shapes=[*summary_shapes, *signal_shapes],
+        annotations=summary_annotations,
+    )
+
+    gauge_domains = {
+        "Net Sent (10d)": ([0.65, 0.81], [0.50, 0.78]),
+        "Fear Share (10d)": ([0.83, 0.99], [0.50, 0.78]),
+        "Friction Idx": ([0.65, 0.81], [0.12, 0.40]),
+        "Emo. Density": ([0.83, 0.99], [0.12, 0.40]),
+    }
+    latest_gauge_values = {
+        "Net Sent (10d)": latest["Net Sentiment (10d)"],
+        "Fear Share (10d)": latest["Fear % (10d)"],
+        "Friction Idx": latest["Friction Index (10d)"],
+        "Emo. Density": latest["Emotional Density (10d)"],
+    }
+    gauge_shapes: list[dict[str, object]] = []
+    gauge_annotations: list[dict[str, object]] = []
+    for name, domain in gauge_domains.items():
+        value = float(latest_gauge_values[name])
+        shapes, annotations = _sentiment_card_gauge_visuals(
+            name,
+            value,
+            domain,
+        )
+        gauge_shapes.extend(shapes)
+        gauge_annotations.extend(annotations)
+    figure.update_layout(
+        shapes=[*figure.layout.shapes, *gauge_shapes],
+        annotations=[*figure.layout.annotations, *gauge_annotations],
+    )
+    return figure
+
+
+def render_postprime_sentiment_card_png(frame: pd.DataFrame) -> bytes:
+    """Render the sentiment market-mood card at exactly 1600 by 900 pixels."""
+    figure = _prepare_postprime_card_figure(
+        build_postprime_sentiment_card_figure(frame)
     )
     return figure.to_image(
         format="png",

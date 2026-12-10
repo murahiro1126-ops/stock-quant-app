@@ -36,8 +36,10 @@ from postprime_export import (
     compose_plotly_png,
     render_plotly_png,
     render_postprime_card_png,
+    render_postprime_sentiment_card_png,
     render_postprime_stock_card_png,
 )
+from sentiment_card import build_sentiment_market_frame, fetch_nikkei_prices
 from sector_flow import (
     MATRIX_ACCELERATION_THRESHOLD,
     MATRIX_SIGNAL_LABELS,
@@ -281,6 +283,7 @@ if app_mode == APP_MODE_YOUTUBE:
         history_records = []
         history_load_failed = True
 
+    history_signature = None
     if history_records:
         history_frame = pd.DataFrame(history_records).sort_values(
             ["published_date", "channel_key", "video_id"],
@@ -312,16 +315,72 @@ if app_mode == APP_MODE_YOUTUBE:
             "Emotional Density",
         ]
         history_frame = history_frame[history_columns]
-        st.caption(f"履歴CSVの全{len(history_frame)}件（公開日・新しい順）")
-        st.dataframe(
-            history_frame,
+        history_signature = hashlib.sha256(
+            pd.DataFrame(history_records).to_json(
+                orient="records",
+                force_ascii=False,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        with st.expander(
+            f"センチメント履歴一覧を表示（全{len(history_frame)}件）",
+            expanded=False,
+        ):
+            st.caption(f"履歴CSVの全{len(history_frame)}件（公開日・新しい順）")
+            st.dataframe(
+                history_frame,
+                width="stretch",
+                height=min(900, max(350, 42 + len(history_frame) * 35)),
+                hide_index=True,
+                alt="過去に保存したYouTubeセンチメント分析の履歴",
+            )
+    else:
+        with st.expander("センチメント履歴一覧を表示（全0件）", expanded=False):
+            if not history_load_failed:
+                st.info("履歴CSVに表示できるデータがありません。")
+
+    sentiment_card_key = "sentiment-postprime-card-png-data"
+    sentiment_card_signature_key = "sentiment-postprime-card-signature"
+    if st.button(
+        "画像出力(D) | PostPrime用16:9カードを作成",
+        key="generate-postprime-sentiment-card-d",
+        disabled=not history_records or history_load_failed,
+    ):
+        try:
+            published_dates = [
+                str(record["published_date"]) for record in history_records
+            ]
+            start_date = min(published_dates)
+            end_date = max(published_dates)
+            with st.spinner("日経平均データとセンチメントを集計しています..."):
+                nikkei_prices = fetch_nikkei_prices(start_date, end_date)
+                market_frame = build_sentiment_market_frame(
+                    history_records,
+                    nikkei_prices,
+                )
+                card_png = render_postprime_sentiment_card_png(market_frame)
+            st.session_state[sentiment_card_key] = card_png
+            st.session_state[sentiment_card_signature_key] = history_signature
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
+            st.session_state.pop(sentiment_card_key, None)
+            st.session_state.pop(sentiment_card_signature_key, None)
+            st.error(f"PostPrime用センチメントカードを生成できませんでした: {exc}")
+    if (
+        history_signature
+        and st.session_state.get(sentiment_card_signature_key) == history_signature
+        and st.session_state.get(sentiment_card_key)
+    ):
+        st.image(
+            st.session_state[sentiment_card_key],
             width="stretch",
-            height=min(900, max(350, 42 + len(history_frame) * 35)),
-            hide_index=True,
-            alt="過去に保存したYouTubeセンチメント分析の履歴",
+            alt="Nikkei 225 and YouTube sentiment market mood analysis card",
         )
-    elif not history_load_failed:
-        st.info("履歴CSVに表示できるデータがありません。")
+        st.download_button(
+            "画像出力(D)｜PostPrime用16:9カードをダウンロード",
+            data=st.session_state[sentiment_card_key],
+            file_name="nikkei225_youtube-sentiment_postprime-card-16x9.png",
+            mime="image/png",
+            key="download-postprime-sentiment-card-d",
+        )
     st.stop()
 
 GEMINI_API_KEY = get_gemini_api_key()
