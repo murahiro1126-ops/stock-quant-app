@@ -201,6 +201,45 @@ def test_sentiment_card_layout_and_png_dimensions(monkeypatch):
     assert figure.layout.title.text.endswith("(2026-01-20)")
     assert "NIKKEI 225 x YOUTUBE SENTIMENT" in figure.layout.title.text
     assert "86.7%" in {annotation.text for annotation in figure.layout.annotations}
+    annotations = list(figure.layout.annotations)
+    annotation_labels = {annotation.text for annotation in annotations}
+    assert {
+        "Fear % (10d)",
+        "Euphoria % (10d)",
+        "Mock+Anger % (10d)",
+        "Net Sent (10d)",
+        "Friction (10d)",
+    }.issubset(annotation_labels)
+    fear_legend = next(
+        annotation
+        for annotation in annotations
+        if annotation.text == "Fear % (10d)" and annotation.y < 0.5
+    )
+    net_legend = next(
+        annotation
+        for annotation in annotations
+        if annotation.text == "Net Sent (10d)" and annotation.y < 0.3
+    )
+    assert fear_legend.y == pytest.approx(0.465)
+    assert net_legend.y == pytest.approx(0.245)
+    assert figure.layout.yaxis2.domain == (0.3, 0.44)
+    assert figure.layout.yaxis3.domain == (0.08, 0.22)
+    assert fear_legend.y > figure.layout.yaxis2.domain[1]
+    assert fear_legend.y < figure.layout.yaxis.domain[0]
+    assert net_legend.y > figure.layout.yaxis3.domain[1]
+    assert net_legend.y < figure.layout.yaxis2.domain[0]
+    assert all(
+        not trace.showlegend
+        for trace in figure.data
+        if trace.name
+        in {
+            "Fear % (10d)",
+            "Euphoria % (10d)",
+            "Mock+Anger % (10d)",
+            "Net Sent (10d)",
+            "Friction (10d)",
+        }
+    )
     assert len(
         [shape for shape in figure.layout.shapes if shape.type == "path"]
     ) >= len(SENTIMENT_GAUGES) * 3

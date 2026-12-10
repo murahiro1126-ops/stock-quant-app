@@ -1642,6 +1642,14 @@ def render_postprime_stock_card_png(
     )
 
 
+_SENTIMENT_CARD_GAUGE_TITLES = {
+    "Net Sent (10d)": "Net Sent",
+    "Fear Share (10d)": "Fear Share",
+    "Friction Idx": "Friction Idx",
+    "Emo. Density": "Emo. Density",
+}
+
+
 def _sentiment_card_gauge_visuals(
     name: str,
     value: float,
@@ -1764,7 +1772,7 @@ def _sentiment_card_gauge_visuals(
     annotations.extend(
         [
             {
-                "text": name,
+                "text": _SENTIMENT_CARD_GAUGE_TITLES[name],
                 "xref": "paper",
                 "yref": "paper",
                 "x": center_x,
@@ -1880,8 +1888,8 @@ def build_postprime_sentiment_card_figure(frame: pd.DataFrame) -> go.Figure:
         rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.07,
-        row_heights=[0.43, 0.3, 0.27],
+        vertical_spacing=0.045,
+        row_heights=[0.42, 0.29, 0.29],
     )
     for column, label, color, width in (
         ("Close", "Close", "#17243A", 2.5),
@@ -1985,6 +1993,60 @@ def build_postprime_sentiment_card_figure(frame: pd.DataFrame) -> go.Figure:
                     }
                 )
 
+    panel_legend_shapes: list[dict[str, object]] = []
+    panel_legend_annotations: list[dict[str, object]] = []
+
+    def add_panel_legend(
+        items: tuple[tuple[float, str, str, str], ...],
+        y: float,
+    ) -> None:
+        for x, label, color, dash in items:
+            panel_legend_shapes.append(
+                {
+                    "type": "line",
+                    "xref": "paper",
+                    "yref": "paper",
+                    "x0": x,
+                    "x1": x + 0.018,
+                    "y0": y,
+                    "y1": y,
+                    "line": {"color": color, "width": 2, "dash": dash},
+                }
+            )
+            panel_legend_annotations.append(
+                {
+                    "text": label,
+                    "xref": "paper",
+                    "yref": "paper",
+                    "x": x + 0.024,
+                    "y": y,
+                    "xanchor": "left",
+                    "yanchor": "middle",
+                    "showarrow": False,
+                    "font": {
+                        "family": CHART_FONT_FAMILY,
+                        "size": 13,
+                        "color": "#344054",
+                    },
+                }
+            )
+
+    add_panel_legend(
+        (
+            (0.07, "Fear % (10d)", "#EF4444", "solid"),
+            (0.26, "Euphoria % (10d)", "#F59E0B", "solid"),
+            (0.46, "Mock+Anger % (10d)", "#8B5CF6", "dash"),
+        ),
+        y=0.465,
+    )
+    add_panel_legend(
+        (
+            (0.07, "Net Sent (10d)", "#10B981", "solid"),
+            (0.31, "Friction (10d)", "#F97316", "dashdot"),
+        ),
+        y=0.245,
+    )
+
     figure.update_xaxes(
         domain=[0.06, 0.61],
         showgrid=True,
@@ -2025,9 +2087,9 @@ def build_postprime_sentiment_card_figure(frame: pd.DataFrame) -> go.Figure:
             row=row,
             col=1,
         )
-    figure.update_yaxes(domain=[0.49, 0.75], row=1, col=1)
-    figure.update_yaxes(domain=[0.275, 0.445], row=2, col=1)
-    figure.update_yaxes(domain=[0.085, 0.225], row=3, col=1)
+    figure.update_yaxes(domain=[0.52, 0.75], row=1, col=1)
+    figure.update_yaxes(domain=[0.30, 0.44], row=2, col=1)
+    figure.update_yaxes(domain=[0.08, 0.22], row=3, col=1)
 
     range_track_left, range_track_right = 0.055, 0.345
     rank_track_left, rank_track_right = 0.405, 0.665
@@ -2232,8 +2294,8 @@ def build_postprime_sentiment_card_figure(frame: pd.DataFrame) -> go.Figure:
                 "family": CHART_FONT_FAMILY,
             },
         },
-        shapes=[*summary_shapes, *signal_shapes],
-        annotations=summary_annotations,
+        shapes=[*summary_shapes, *signal_shapes, *panel_legend_shapes],
+        annotations=[*summary_annotations, *panel_legend_annotations],
     )
 
     gauge_domains = {
