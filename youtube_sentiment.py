@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import os
+import random
 import re
 import threading
 import time
@@ -62,9 +63,10 @@ HISTORY_FIELDS = (
     "friction_index",
     "emotional_density",
 )
-API_MAX_RETRIES = 5
-API_RETRY_BASE_SECONDS = 1.0
+API_MAX_RETRIES = 6
+API_RETRY_BASE_SECONDS = 3.0
 API_RETRY_MAX_SECONDS = 60.0
+API_RETRY_JITTER_SECONDS = 1.0
 API_REQUEST_INTERVAL_SECONDS = 0.5
 GEMINI_REQUEST_INTERVAL_SECONDS = 2.0
 _api_request_lock = threading.Lock()
@@ -408,10 +410,12 @@ def _retry_delay(attempt: int, retry_after: str | None = None) -> float:
                 )
             except (TypeError, ValueError, OverflowError):
                 pass
-    return min(
+    exponential_delay = min(
         API_RETRY_BASE_SECONDS * (2**attempt),
         API_RETRY_MAX_SECONDS,
     )
+    jitter = random.uniform(0.0, API_RETRY_JITTER_SECONDS)
+    return min(exponential_delay + jitter, API_RETRY_MAX_SECONDS)
 
 
 def _wait_for_api_request() -> None:

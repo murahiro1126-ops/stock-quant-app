@@ -1032,7 +1032,11 @@ def test_fetch_json_logs_first_500_characters_for_non_json_youtube_error(
     assert "x" * 501 not in output
 
 
-def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
+@pytest.mark.parametrize("http_status", [429, 503])
+def test_fetch_json_retries_http_errors_with_exponential_backoff(
+    monkeypatch,
+    http_status,
+):
     calls = []
     delays = []
     retry_events = []
@@ -1055,8 +1059,8 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
         if len(calls) < 5:
             raise urllib.error.HTTPError(
                 request.full_url,
-                429,
-                "Too Many Requests",
+                http_status,
+                "Temporary API failure",
                 {},
                 io.BytesIO(b"rate limited"),
             )
@@ -1064,6 +1068,10 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+    monkeypatch.setattr(
+        "youtube_sentiment.random.uniform",
+        lambda _start, _end: 0.5,
+    )
     monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     result = fetch_json(
@@ -1073,8 +1081,45 @@ def test_fetch_json_retries_http_429_with_exponential_backoff(monkeypatch):
 
     assert result == {"ok": True}
     assert len(calls) == 5
-    assert delays == [1.0, 2.0, 4.0, 8.0]
-    assert [event["http_status"] for event in retry_events] == [429] * 4
+    assert delays == [3.5, 6.5, 12.5, 24.5]
+    assert [event["http_status"] for event in retry_events] == [http_status] * 4
+    assert [event["delay_seconds"] for event in retry_events] == delays
+
+
+def test_fetch_json_reaches_retry_limit_for_http_503(monkeypatch):
+    calls = []
+    delays = []
+    retry_events = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request.full_url)
+        raise urllib.error.HTTPError(
+            request.full_url,
+            503,
+            "Service Unavailable",
+            {},
+            io.BytesIO(b"temporarily unavailable"),
+        )
+
+    monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+    monkeypatch.setattr(
+        "youtube_sentiment.random.uniform",
+        lambda _start, _end: 0.5,
+    )
+    monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
+
+    with pytest.raises(YouTubeSentimentError, match="HTTP 503"):
+        fetch_json(
+            "https://generativelanguage.googleapis.com/test",
+            on_retry=retry_events.append,
+        )
+
+    assert len(calls) == 7
+    assert delays == [3.5, 6.5, 12.5, 24.5, 48.5, 60.0]
+    assert len(retry_events) == 6
+    assert [event["attempt"] for event in retry_events] == [1, 2, 3, 4, 5, 6]
+    assert all(event["max_retries"] == 6 for event in retry_events)
     assert [event["delay_seconds"] for event in retry_events] == delays
 
 
@@ -1103,13 +1148,17 @@ def test_fetch_json_retries_connection_errors(monkeypatch):
 
     monkeypatch.setattr("youtube_sentiment.urllib.request.urlopen", fake_urlopen)
     monkeypatch.setattr("youtube_sentiment.time.sleep", delays.append)
+    monkeypatch.setattr(
+        "youtube_sentiment.random.uniform",
+        lambda _start, _end: 0.5,
+    )
     monkeypatch.setattr("youtube_sentiment.API_REQUEST_INTERVAL_SECONDS", 0)
 
     result = fetch_json("https://generativelanguage.googleapis.com/test")
 
     assert result == {"ok": True}
     assert len(calls) == 2
-    assert delays == [1.0]
+    assert delays == [3.5]
 
 
 def test_fetch_json_spaces_separate_api_requests(monkeypatch):
